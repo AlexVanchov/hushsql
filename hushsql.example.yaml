@@ -1,14 +1,16 @@
+# Example policy. Replace every CHANGE_ME; keep this file and the key files out of version control.
 listen: ":3306"
 backend: {dsn: "root:CHANGE_ME@tcp(127.0.0.1:3306)/"}
-keys: {provider: file, path: ./master.key}
-subject_tokens: {alg: EdDSA, public_key: ./auth.pub}
+keys: {provider: file, path: ./master.key}                     # 32 random bytes, hex
+subject_tokens: {alg: EdDSA, public_key: ./auth.pub}           # verifies session tokens
 users:
   app: {password: CHANGE_ME, role: app}
   mailer: {password: CHANGE_ME, role: mailer}
   plain: {password: CHANGE_ME, role: plain}
+  low: {password: CHANGE_ME, role: low}
 tables:
   customers:
-    subject: id
+    subject: id                                                # column identifying the person
     sensitive:
       email: {normalize: email, mask: email}
       phone: {normalize: digits, mask: last4}
@@ -16,10 +18,11 @@ roles:
   app: {plaintext_budget: 200/min}
   mailer: {actions: [SEND_MAIL], plaintext_budget: 0}
   plain: {plaintext_budget: 0}
-shapes: {mode: learn, file: ./shapes.json}
+  low: {plaintext_budget: 3/min}
+shapes: {mode: learn, file: ./shapes.json}                     # learn, then switch to enforce
 audit: {path: ./audit.jsonl}
 smtp:
-  host: 127.0.0.1:25
-  from: noreply@hushsql.test
+  host: smtp.example.test:25
+  from: noreply@example.test
   templates:
     welcome: {subject: "Welcome", body: "Hello {{name}}"}

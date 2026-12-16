@@ -18,6 +18,7 @@ type facts struct {
 	subquery bool
 	aggr     bool
 	natural  bool
+	sendMail []*ast.FuncCallExpr
 	aliases  []string // lower-cased select-field, table and derived-column aliases
 }
 
@@ -89,6 +90,10 @@ func (f *facts) note(x any) {
 		f.subquery = true
 	case *ast.AggregateFuncExpr, *ast.WindowFuncExpr:
 		f.aggr = true
+	case *ast.FuncCallExpr:
+		if n.FnName.L == sendMailName {
+			f.sendMail = append(f.sendMail, n)
+		}
 	case *ast.Join:
 		if n.NaturalJoin {
 			f.natural = true

@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/AlexVanchov/hushsql/internal/actions"
 	"github.com/AlexVanchov/hushsql/internal/audit"
 	"github.com/AlexVanchov/hushsql/internal/backend"
 	"github.com/AlexVanchov/hushsql/internal/crypt"
@@ -90,6 +91,13 @@ func serve(args []string) error {
 		if opt.Verifier, err = subject.NewVerifier(pol.SubjectTokens.PublicKey); err != nil {
 			return fmt.Errorf("subject_tokens: %w", err)
 		}
+	}
+	if pol.SMTP.Host != "" {
+		m, err := actions.NewMailer(pol.SMTP)
+		if err != nil {
+			return fmt.Errorf("smtp: %w", err)
+		}
+		opt.Mailer = m
 	}
 	if opt.Shapes, err = policy.OpenShapes(pol.Shapes.File, pol.Shapes.Mode); err != nil {
 		return err

@@ -5,7 +5,12 @@ import (
 
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/opcode"
+	driver "github.com/pingcap/tidb/pkg/parser/test_driver"
 )
+
+const sendMailName = "send_mail"
+
+var errSendMail = unsupported("SEND_MAIL is allowed only as a select-list item over a sensitive column of a simple SELECT")
 
 // selectStmt handles a SELECT touching a protected table: D25 if simple,
 // else D26.
@@ -31,6 +36,7 @@ func (c *classifier) simpleSelect(s *ast.SelectStmt, tg *target) error {
 		outs   []*Sensitive
 		cols   []Column
 		loaded bool
+		acts   = map[int]*MailAction{}
 	)
 	for _, fld := range s.Fields.Fields {
 		if fld.AsName.L == HiddenSubject || strings.HasSuffix(fld.AsName.L, BidxSuffix) {
@@ -68,6 +74,17 @@ func (c *classifier) simpleSelect(s *ast.SelectStmt, tg *target) error {
 				}
 				outs = append(outs, sv)
 			}
+			continue
+		}
+		if fc, ok := fld.Expr.(*ast.FuncCallExpr); ok && fc.FnName.L == sendMailName {
+			ce, sv, act, err := c.sendMailItem(fc, fld, tg)
+			if err != nil {
+				return err
+			}
+			fld.Expr = ce
+			acts[len(outs)] = act
+			fields = append(fields, fld)
+			outs = append(outs, sv)
 			continue
 		}
 		var sv *Sensitive
@@ -151,8 +168,56 @@ func (c *classifier) simpleSelect(s *ast.SelectStmt, tg *target) error {
 		}
 		s.Fields.Fields = append(s.Fields.Fields, hidden)
 		res = &Result{Cols: outs, Hidden: len(outs)}
+		if len(acts) > 0 {
+			res.Actions = make([]*MailAction, len(outs))
+			for i, a := range acts {
+				res.Actions[i] = a
+			}
+		}
 	}
 	return c.single(s, res)
+}
+
+// sendMailItem accepts SEND_MAIL(col, 'tpl'[, 'json' | ?]) as a select-list
+// item (D41) and returns the bare column that replaces it.
+func (c *classifier) sendMailItem(fc *ast.FuncCallExpr, fld *ast.SelectField, tg *target) (*ast.ColumnNameExpr, *Sensitive, *MailAction, error) {
+	if fc.Schema.L != "" || len(fc.Args) < 2 || len(fc.Args) > 3 {
+		return nil, nil, nil, errSendMail
+	}
+	ce, ok := fc.Args[0].(*ast.ColumnNameExpr)
+	if !ok || !tg.qualOK(ce.Name) {
+		return nil, nil, nil, errSendMail
+	}
+	sv := tg.sensitive(ce.Name.Name.L)
+	if sv == nil {
+		return nil, nil, nil, errSendMail
+	}
+	tv, ok := fc.Args[1].(*driver.ValueExpr)
+	if !ok || !plainString(tv) {
+		return nil, nil, nil, errSendMail
+	}
+	act := &MailAction{Name: "SEND_MAIL", Template: tv.GetString()}
+	if fld.AsName.O != "" {
+		act.Name = fld.AsName.O
+	}
+	if len(fc.Args) == 3 {
+		switch v := fc.Args[2].(type) {
+		case *driver.ParamMarkerExpr:
+			val := c.b.paramValue(v)
+			act.Vars = &val
+		case *driver.ValueExpr:
+			if !plainString(v) {
+				return nil, nil, nil, errSendMail
+			}
+			act.Vars = &Value{Param: -1, Lit: v.GetString()}
+		default:
+			return nil, nil, nil, errSendMail
+		}
+	}
+	c.accepted[ce.Name] = true
+	c.touch(sv)
+	c.mailOK[fc] = true
+	return ce, sv, act, nil
 }
 
 func checkAliases(n ast.Node, aliases map[string]bool) error {

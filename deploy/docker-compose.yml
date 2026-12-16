@@ -15,6 +15,15 @@ services:
       retries: 40
       start_period: 10s
 
+  mailsink:
+    image: axllent/mailpit:v1.21.8
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 2s
+
   hushsql:
     build:
       context: ..
@@ -97,6 +106,22 @@ services:
     environment:
       <<: *hush-env
       HUSH_AUTH_KEY: /run/secrets/auth.key
+    volumes:
+      - ./secrets/auth.key:/run/secrets/auth.key:ro
+      - hushsql-data:/var/lib/hushsql:ro
+
+  security-m4:
+    profiles: ["test"]
+    build:
+      context: ..
+      dockerfile: test/security/m4/Dockerfile
+    depends_on:
+      mailsink:
+        condition: service_healthy
+    environment:
+      <<: *hush-env
+      HUSH_AUTH_KEY: /run/secrets/auth.key
+      SINK_URL: http://mailsink:8025
     volumes:
       - ./secrets/auth.key:/run/secrets/auth.key:ro
       - hushsql-data:/var/lib/hushsql:ro

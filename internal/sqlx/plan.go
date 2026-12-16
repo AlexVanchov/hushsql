@@ -10,6 +10,7 @@ const (
 	CodeBudget       = "HSH003"
 	CodeUnparseable  = "HSH004"
 	CodeBadToken     = "HSH005"
+	CodeNotPermitted = "HSH006"
 
 	// HiddenSubject is the alias of the subject column added to SELECTs
 	// that return sensitive columns.
@@ -97,6 +98,29 @@ type Stmt struct {
 type Result struct {
 	Cols   []*Sensitive
 	Hidden int
+	// Actions is nil or parallel to Cols: a non-nil entry makes that column
+	// a SEND_MAIL action over the sensitive column Cols[i] (D41).
+	Actions []*MailAction
+}
+
+// MailAction is one SEND_MAIL(col, 'tpl'[, json]) select-list item.
+type MailAction struct {
+	Name     string // client column name
+	Template string
+	Vars     *Value // nil without a third argument
+}
+
+// HasActions reports whether the result holds a SEND_MAIL column.
+func (r *Result) HasActions() bool {
+	if r == nil {
+		return false
+	}
+	for _, a := range r.Actions {
+		if a != nil {
+			return true
+		}
+	}
+	return false
 }
 
 type Sensitive struct {

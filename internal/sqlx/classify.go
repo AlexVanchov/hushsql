@@ -120,6 +120,8 @@ type classifier struct {
 	// accepted column references to sensitive or blind-index columns
 	accepted map[*ast.ColumnName]bool
 	sens     map[string]bool
+	// SEND_MAIL calls accepted as select-list actions (D41)
+	mailOK map[*ast.FuncCallExpr]bool
 }
 
 func (c *classifier) run() (*Plan, error) {
@@ -129,6 +131,7 @@ func (c *classifier) run() (*Plan, error) {
 	c.accepted = map[*ast.ColumnName]bool{}
 	c.sens = map[string]bool{}
 	c.touched = map[string]*policy.Table{}
+	c.mailOK = map[*ast.FuncCallExpr]bool{}
 	if _, ok := c.stmt.(ast.DDLNode); ok {
 		c.plan.DDL = true
 		c.plan.Kind = KindDDL
@@ -155,6 +158,9 @@ func (c *classifier) run() (*Plan, error) {
 		}
 	}
 	if len(c.touched) == 0 {
+		if len(c.f.sendMail) > 0 {
+			return nil, errSendMail
+		}
 		c.plan.Action = ActionPass
 		return c.plan, nil
 	}
@@ -208,6 +214,11 @@ func (c *classifier) run() (*Plan, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+	for _, fc := range c.f.sendMail {
+		if !c.mailOK[fc] {
+			return nil, errSendMail
+		}
 	}
 	for k := range c.sens {
 		c.plan.Sensitive = append(c.plan.Sensitive, k)

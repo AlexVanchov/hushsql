@@ -296,7 +296,7 @@ func TestRejected(t *testing.T) {
 		{"SELECT (email) FROM customers", "HSH001"},
 		{"SELECT email + 0 FROM customers", "HSH001"},
 		{"SELECT LENGTH(email) FROM customers", "HSH001"},
-		{"SELECT SEND_MAIL(email, 'welcome') FROM customers", "HSH001"},
+		{"SELECT SEND_MAIL(email, 'welcome') FROM customers ORDER BY SEND_MAIL(email, 'welcome')", "HSH001"},
 		{"SELECT email__bidx FROM customers", "HSH001"},
 		{"SELECT name FROM customers WHERE email__bidx = 'x'", "HSH001"},
 		{"SELECT name AS __hush_subj FROM customers", "HSH001"},

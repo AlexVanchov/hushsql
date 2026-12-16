@@ -1,8 +1,12 @@
 package wire
 
 import (
+	"bytes"
+	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"strconv"
 	"strings"
@@ -26,7 +30,17 @@ const (
 	varPrefix     = "@__hush_p"
 	// utf8mb4_0900_ai_ci, the collation reported for sensitive columns (D35).
 	sensitiveCollation = 255
+	// maxMailRows caps the messages one SEND_MAIL statement may send.
+	maxMailRows = 100
+	mailQueued  = "queued"
+	mailFailed  = "failed"
 )
+
+// Mailer sends SEND_MAIL messages (D41); *actions.Mailer implements it.
+type Mailer interface {
+	Send(to, template string, vars map[string]string) error
+	HasTemplate(name string) bool
+}
 
 // Options are the M3 components; a nil member turns its feature off
 // (no verifier: no token is ever valid; no budgets: nothing is revealed).
@@ -36,6 +50,8 @@ type Options struct {
 	Shapes   *policy.ShapeRegistry
 	Audit    *audit.Log
 	Now      func() time.Time
+	Mailer   Mailer          // nil: every SEND_MAIL row fails
+	Approver policy.Approver // nil: policy.NoApproval
 }
 
 // shared is the state common to all sessions of a server.
@@ -55,6 +71,9 @@ func NewEngineFactory(pol *policy.Policy, cr *crypt.Engine, opt Options) EngineF
 	if opt.Now == nil {
 		opt.Now = time.Now
 	}
+	if opt.Approver == nil {
+		opt.Approver = policy.NoApproval{}
+	}
 	sh := &shared{pol: pol, cr: cr, opt: opt}
 	return func(s *Session) (Engine, error) {
 		if cr == nil {
@@ -73,6 +92,13 @@ type hushEngine struct {
 	gen    uint64
 	claims *subject.Claims
 	stats  revealStats
+	mail   *mailRun
+}
+
+// mailRun is the state of the running SEND_MAIL statement.
+type mailRun struct {
+	vars   []map[string]string // per result column
+	failed bool
 }
 
 // revealStats describe the reveal decisions of the running statement.
@@ -140,17 +166,22 @@ func (e *hushEngine) reject(plan *sqlx.Plan, r *sqlx.Reject) error {
 
 // audit appends one entry for plan; a failure fails the statement.
 func (e *hushEngine) audit(plan *sqlx.Plan, outcome string) error {
-	l := e.sh.opt.Audit
-	if l == nil {
-		return nil
-	}
-	ent := audit.Entry{Role: e.role, Shape: plan.Shape, Table: strings.Join(plan.Tables, ","), Outcome: outcome}
+	var cols []string
 	for _, c := range plan.Sensitive {
 		if len(plan.Tables) == 1 {
 			c = strings.TrimPrefix(c, plan.Tables[0]+".")
 		}
-		ent.Columns = append(ent.Columns, c)
+		cols = append(cols, c)
 	}
+	return e.auditCols(plan, outcome, cols)
+}
+
+func (e *hushEngine) auditCols(plan *sqlx.Plan, outcome string, cols []string) error {
+	l := e.sh.opt.Audit
+	if l == nil {
+		return nil
+	}
+	ent := audit.Entry{Role: e.role, Shape: plan.Shape, Table: strings.Join(plan.Tables, ","), Outcome: outcome, Columns: cols}
 	if e.claims != nil {
 		ent.Subject = e.claims.Sub
 	}
@@ -173,6 +204,9 @@ func (e *hushEngine) finish(plan *sqlx.Plan, r *mysql.Result, err error) (*mysql
 	if len(plan.Tables) == 0 {
 		return r, nil
 	}
+	if plan.Stmt != nil && plan.Stmt.Result.HasActions() {
+		return e.finishMail(plan, r)
+	}
 	outcome := "ok"
 	if plan.Stmt != nil && plan.Stmt.Result != nil {
 		outcome = "masked"
@@ -189,6 +223,175 @@ func (e *hushEngine) finish(plan *sqlx.Plan, r *mysql.Result, err error) (*mysql
 		}
 	}
 	return r, nil
+}
+
+// finishMail audits a SEND_MAIL statement (D41, D47): one entry for the
+// action columns, plus the usual read entry when ordinary sensitive columns
+// were returned with it.
+func (e *hushEngine) finishMail(plan *sqlx.Plan, r *mysql.Result) (*mysql.Result, error) {
+	res := plan.Stmt.Result
+	var acts, reads []string
+	for i, c := range res.Cols {
+		if c == nil {
+			continue
+		}
+		if res.Actions[i] != nil {
+			acts = append(acts, c.Column)
+		} else {
+			reads = append(reads, c.Column)
+		}
+	}
+	outcome := mailQueued
+	if e.mail == nil || e.mail.failed {
+		outcome = mailFailed
+	}
+	if err := e.auditCols(plan, outcome, acts); err != nil {
+		return nil, err
+	}
+	if len(reads) > 0 {
+		outcome = "masked"
+		if e.stats.revealed > 0 {
+			outcome = "revealed"
+		}
+		if err := e.auditCols(plan, outcome, reads); err != nil {
+			return nil, err
+		}
+	}
+	if e.stats.denied {
+		if err := e.auditCols(plan, sqlx.CodeBudget, reads); err != nil {
+			return nil, err
+		}
+	}
+	return r, nil
+}
+
+var (
+	errNotPermitted = &sqlx.Reject{Code: sqlx.CodeNotPermitted, Msg: "action not permitted for this role"}
+	errNotApproved  = &sqlx.Reject{Code: sqlx.CodeNotPermitted, Msg: "action not approved"}
+	errTemplate     = &sqlx.Reject{Code: sqlx.CodeUnsupported, Msg: "unknown mail template"}
+	errMailVars     = &sqlx.Reject{Code: sqlx.CodeUnsupported, Msg: "mail variables must be a flat JSON object of strings, numbers or booleans"}
+	errMailRows     = &sqlx.Reject{Code: sqlx.CodeUnsupported, Msg: "too many rows for SEND_MAIL"}
+)
+
+// startMail checks a SEND_MAIL statement before anything is fetched or
+// sent (D41): role action, approval hook, templates and variables.
+func (e *hushEngine) startMail(plan *sqlx.Plan, res *sqlx.Result, args []any) error {
+	role := e.sh.pol.Roles[e.role]
+	if role == nil || !role.Can(policy.ActionSendMail) {
+		return errNotPermitted
+	}
+	var cols []string
+	for i, a := range res.Actions {
+		if a != nil {
+			cols = append(cols, res.Cols[i].Column)
+		}
+	}
+	ap := e.sh.opt.Approver
+	if ap == nil {
+		ap = policy.NoApproval{}
+	}
+	req := policy.ApprovalRequest{
+		Role:   e.role,
+		Action: policy.ActionSendMail,
+		Table:  strings.Join(plan.Tables, ","),
+		Column: strings.Join(cols, ","),
+		Shape:  plan.Shape,
+	}
+	if ap.Approve(context.Background(), req) != nil {
+		return errNotApproved
+	}
+	run := &mailRun{vars: make([]map[string]string, len(res.Actions))}
+	for i, a := range res.Actions {
+		if a == nil {
+			continue
+		}
+		if !e.hasTemplate(a.Template) {
+			return errTemplate
+		}
+		vars, err := mailVars(a.Vars, args)
+		if err != nil {
+			return err
+		}
+		run.vars[i] = vars
+	}
+	e.mail = run
+	return nil
+}
+
+func (e *hushEngine) hasTemplate(name string) bool {
+	if m := e.sh.opt.Mailer; m != nil {
+		return m.HasTemplate(name)
+	}
+	return e.sh.pol.SMTP.Templates[name] != nil
+}
+
+// mailVars decodes the optional JSON argument of SEND_MAIL.
+func mailVars(v *sqlx.Value, args []any) (map[string]string, error) {
+	out := map[string]string{}
+	if v == nil {
+		return out, nil
+	}
+	raw, err := v.Resolve(args)
+	if err != nil {
+		return nil, err
+	}
+	var b []byte
+	switch x := raw.(type) {
+	case string:
+		b = []byte(x)
+	case []byte:
+		b = x
+	case mysql.TypedBytes:
+		switch x.Type {
+		case mysql.MYSQL_TYPE_VARCHAR, mysql.MYSQL_TYPE_VAR_STRING, mysql.MYSQL_TYPE_STRING,
+			mysql.MYSQL_TYPE_TINY_BLOB, mysql.MYSQL_TYPE_MEDIUM_BLOB, mysql.MYSQL_TYPE_LONG_BLOB,
+			mysql.MYSQL_TYPE_BLOB:
+			b = x.Bytes
+		default:
+			return nil, errMailVars
+		}
+	default:
+		return nil, errMailVars
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return nil, errMailVars
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errMailVars
+	}
+	for k, val := range obj {
+		switch x := val.(type) {
+		case string:
+			out[k] = x
+		case json.Number:
+			out[k] = x.String()
+		case bool:
+			out[k] = strconv.FormatBool(x)
+		default:
+			return nil, errMailVars
+		}
+	}
+	return out, nil
+}
+
+// sendCell decrypts one stored recipient inside the server and sends the
+// message; the plaintext never leaves this function.
+func (e *hushEngine) sendCell(col *sqlx.Sensitive, act *sqlx.MailAction, i int, subject string, c cell) string {
+	m := e.sh.opt.Mailer
+	if m != nil && e.mail != nil && !c.null && len(c.val) > 0 && subject != "" {
+		if pt, err := e.sh.cr.Decrypt(col.Table, col.Column, subject, c.val); err == nil {
+			if m.Send(string(pt), act.Template, e.mail.vars[i]) == nil {
+				return mailQueued
+			}
+		}
+	}
+	if e.mail != nil {
+		e.mail.failed = true
+	}
+	return mailFailed
 }
 
 // setToken is D37: the token is verified here and never forwarded.
@@ -343,6 +546,10 @@ func (e *hushEngine) Prepare(sql string) (*Prepared, error) {
 				out = append(out, fields[i])
 				continue
 			}
+			if a := actionAt(res, i); a != nil {
+				out = append(out, actionField(a.Name).Dump())
+				continue
+			}
 			f := &mysql.Field{}
 			if err := f.Parse(fields[i]); err != nil {
 				return nil, err
@@ -400,6 +607,7 @@ func (e *hushEngine) CloseStmt(ps *Prepared) error {
 
 func (e *hushEngine) run(plan *sqlx.Plan, args []any, text bool) (*mysql.Result, error) {
 	e.stats = revealStats{}
+	e.mail = nil
 	switch {
 	case plan.Insert != nil:
 		return e.runInsert(plan.Insert, args)
@@ -412,6 +620,12 @@ func (e *hushEngine) run(plan *sqlx.Plan, args []any, text bool) (*mysql.Result,
 }
 
 func (e *hushEngine) runStmt(plan *sqlx.Plan, st *sqlx.Stmt, args []any, text bool) (*mysql.Result, error) {
+	acting := st.Result.HasActions()
+	if acting {
+		if err := e.startMail(plan, st.Result, args); err != nil {
+			return nil, err
+		}
+	}
 	if err := e.check(st.Args, args); err != nil {
 		return nil, err
 	}
@@ -436,7 +650,21 @@ func (e *hushEngine) runStmt(plan *sqlx.Plan, st *sqlx.Stmt, args []any, text bo
 		return nil, err
 	}
 	if st.Result != nil && r.Resultset != nil && len(r.Fields) > 0 {
+		if acting {
+			n := 0
+			for _, a := range st.Result.Actions {
+				if a != nil {
+					n++
+				}
+			}
+			if len(r.RowDatas)*n > maxMailRows {
+				return nil, errMailRows
+			}
+		}
 		return e.mask(r, st.Result, binaryRows)
+	}
+	if acting {
+		return nil, &sqlx.Reject{Code: sqlx.CodeUnparseable, Msg: "unexpected result shape"}
 	}
 	return r, nil
 }
@@ -764,25 +992,38 @@ func (e *hushEngine) mask(r *mysql.Result, res *sqlx.Result, binaryRows bool) (*
 	warnings := resultWarnings(r)
 	fields := make([]*mysql.Field, res.Hidden)
 	for i := range fields {
-		if res.Cols[i] != nil {
+		if a := actionAt(res, i); a != nil {
+			fields[i] = actionField(a.Name)
+		} else if res.Cols[i] != nil {
 			fields[i] = sensitiveField(r.Fields[i], res.Cols[i])
 		} else {
 			fields[i] = r.Fields[i]
 		}
 	}
-	rows := make([]mysql.RowData, 0, len(r.RowDatas))
-	for _, rd := range r.RowDatas {
+	split := make([][]cell, len(r.RowDatas))
+	for i, rd := range r.RowDatas {
 		cells, err := splitRow(rd, r.Fields, binaryRows)
 		if err != nil {
 			return nil, err
 		}
+		split[i] = cells
+	}
+	rows := make([]mysql.RowData, 0, len(r.RowDatas))
+	for _, cells := range split {
 		subject := ""
 		if h := cells[res.Hidden]; !h.null {
 			subject = string(h.val)
 		}
 		out := cells[:res.Hidden]
 		for i, col := range res.Cols {
-			if col == nil || out[i].null {
+			if col == nil {
+				continue
+			}
+			if a := actionAt(res, i); a != nil {
+				out[i] = stringCell(e.sendCell(col, a, i, subject, out[i]))
+				continue
+			}
+			if out[i].null {
 				continue
 			}
 			out[i] = stringCell(e.cellValue(col, subject, out[i].val))
@@ -848,4 +1089,23 @@ func sensitiveField(f *mysql.Field, col *sqlx.Sensitive) *mysql.Field {
 	nf.DefaultValue = nil
 	nf.DefaultValueLength = 0
 	return &nf
+}
+
+func actionAt(res *sqlx.Result, i int) *sqlx.MailAction {
+	if i < len(res.Actions) {
+		return res.Actions[i]
+	}
+	return nil
+}
+
+// actionField describes a SEND_MAIL result column: a computed, never NULL
+// VAR_STRING holding "queued" or "failed".
+func actionField(name string) *mysql.Field {
+	return &mysql.Field{
+		Name:         []byte(name),
+		Type:         mysql.MYSQL_TYPE_VAR_STRING,
+		Charset:      sensitiveCollation,
+		ColumnLength: uint32(len(mailQueued) * 4),
+		Flag:         mysql.NOT_NULL_FLAG,
+	}
 }

@@ -6,6 +6,6 @@ Gate attempts are counted per milestone; 3 failed attempts after fixes ends the 
 - [x] M1 Pass-through — `make gate-1` (attempts: 1, passed)
 - [x] M2 Sensitive columns — `make gate-2` (attempts: 1, passed)
 - [x] M3 Presence, budgets, shapes, audit — `make gate-3` (attempts: 1, passed)
-- [ ] M4 Actions — `make gate-4` (attempts: 0)
-- [ ] M5 Interfaces only (no gate)
+- [x] M4 Actions — `make gate-4` (attempts: 1, passed)
+- [x] M5 Interfaces only (no gate): `crypt.RemoteProvider` stub, `policy.Approver` hook
 - [ ] Final review (SPEC §10) and `REPORT.md`

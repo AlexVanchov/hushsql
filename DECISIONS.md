@@ -63,3 +63,4 @@
 - D48 `last4` mask hides values of four characters or fewer entirely.
 - D49 M3 behaviour: over budget writes an `HSH003` audit line in addition to the statement's `masked`/`revealed` line; a budget-0 role reading its own row also logs `HSH003`; in enforce mode an unknown shape is rejected `HSH002` before any `HSH001`/`HSH004` verdict.
 - D50 With no protected tables in the policy the server is a plain pass-through: no shapes, no audit.
+- D51 M4 behaviour: one SEND_MAIL statement may send at most 100 messages (rows × action columns), more → `HSH001` before anything is sent; an unaliased action column is named `SEND_MAIL`; unknown template or non-object JSON → `HSH001`; the approval hook (`policy.Approver`, default `NoApproval`) runs once per SEND_MAIL statement after the role check.

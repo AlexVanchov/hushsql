@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 )
@@ -111,11 +112,14 @@ func CanonicalSubject(s Subject, v any) (string, error) {
 		if !canonicalInt.MatchString(text) {
 			return "", bad
 		}
+		// The value must fit the column, or a non-strict sql_mode stores
+		// another id than the one the ciphertexts are bound to.
+		bits := intBits(s.Type)
 		if s.Kind == SubjectUint {
-			if _, err := strconv.ParseUint(text, 10, 64); err != nil {
+			if _, err := strconv.ParseUint(text, 10, bits); err != nil {
 				return "", bad
 			}
-		} else if _, err := strconv.ParseInt(text, 10, 64); err != nil {
+		} else if _, err := strconv.ParseInt(text, 10, bits); err != nil {
 			return "", bad
 		}
 		if text == "0" && s.AutoIncrement {
@@ -124,6 +128,9 @@ func CanonicalSubject(s Subject, v any) (string, error) {
 		return text, nil
 	case SubjectString:
 		if text == "" || strings.TrimSpace(text) != text {
+			return "", bad
+		}
+		if n, ok := DeclaredLength(s.Type); ok && utf8.RuneCountInString(text) > n {
 			return "", bad
 		}
 		return text, nil

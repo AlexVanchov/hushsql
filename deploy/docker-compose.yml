@@ -126,6 +126,22 @@ services:
       - ./secrets/auth.key:/run/secrets/auth.key:ro
       - hushsql-data:/var/lib/hushsql:ro
 
+  security-review:
+    profiles: ["test"]
+    build:
+      context: ..
+      dockerfile: test/security/review/Dockerfile
+    depends_on:
+      mailsink:
+        condition: service_healthy
+    environment:
+      <<: *hush-env
+      HUSH_AUTH_KEY: /run/secrets/auth.key
+      SINK_URL: http://mailsink:8025
+    volumes:
+      - ./secrets/auth.key:/run/secrets/auth.key:ro
+      - hushsql-data:/var/lib/hushsql:ro
+
   sens-go:
     profiles: ["test"]
     build:

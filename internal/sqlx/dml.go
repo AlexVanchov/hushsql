@@ -69,6 +69,7 @@ func (c *classifier) insertStmt(s *ast.InsertStmt) error {
 	for _, col := range cols {
 		if strings.EqualFold(col.Name, tg.t.Subject) {
 			subj.Kind = subjectKind(col.Type)
+			subj.Type = col.Type
 			subj.AutoIncrement = col.AutoIncrement
 			found = true
 		}

@@ -25,6 +25,8 @@ type Claims struct {
 	Sub string
 	Exp int64
 	Nbf int64
+	// Tbl, if set, limits reveals to one protected table (case-insensitive).
+	Tbl string
 }
 
 // ValidAt reports whether the claims are within their validity window.
@@ -110,6 +112,11 @@ func (v *Verifier) Verify(token string, now time.Time) (*Claims, error) {
 	c.Sub = sub
 	if c.Exp, ok = numericDate(pl["exp"]); !ok {
 		return nil, ErrInvalid
+	}
+	if t, has := pl["tbl"]; has {
+		if c.Tbl, ok = t.(string); !ok || c.Tbl == "" {
+			return nil, ErrInvalid
+		}
 	}
 	if n, has := pl["nbf"]; has {
 		if c.Nbf, ok = numericDate(n); !ok {

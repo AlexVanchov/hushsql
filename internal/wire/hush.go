@@ -27,7 +27,7 @@ import (
 const (
 	fullMask      = "****"
 	savepointName = "__hush_sp"
-	varPrefix     = "@__hush_p"
+	varPrefix     = "@" + sqlx.ReservedVarPrefix + "_p"
 	// utf8mb4_0900_ai_ci, the collation reported for sensitive columns (D35).
 	sensitiveCollation = 255
 	// maxMailRows caps the messages one SEND_MAIL statement may send.
@@ -115,6 +115,16 @@ type hushStmt struct {
 
 func hshErr(r *sqlx.Reject) error {
 	return mysql.NewError(mysql.ER_UNKNOWN_ERROR, r.Code+": "+r.Msg)
+}
+
+// scrubErr keeps the code and SQL state of a backend error on a protected
+// table but drops its message, which can quote stored or blind-index bytes.
+func scrubErr(err error) error {
+	var me *mysql.MyError
+	if errors.As(err, &me) {
+		return &mysql.MyError{Code: me.Code, State: me.State, Message: "hushsql: statement on a protected table failed"}
+	}
+	return err
 }
 
 // toClientErr keeps MySQL errors and rejections, and hides everything else.
@@ -529,7 +539,8 @@ func (e *hushEngine) Prepare(sql string) (*Prepared, error) {
 	}
 	st, err := e.be.Prepare(plan.Stmt.SQL)
 	if err != nil {
-		return nil, err
+		e.clearDiagnostics()
+		return nil, scrubErr(err)
 	}
 	defer st.Close()
 	if st.Params != len(plan.Stmt.Args) {
@@ -606,6 +617,21 @@ func (e *hushEngine) CloseStmt(ps *Prepared) error {
 }
 
 func (e *hushEngine) run(plan *sqlx.Plan, args []any, text bool) (*mysql.Result, error) {
+	r, err := e.runPlan(plan, args, text)
+	var me *mysql.MyError
+	if errors.As(err, &me) || (err == nil && r != nil && resultWarnings(r) > 0) {
+		e.clearDiagnostics()
+	}
+	return r, scrubErr(err)
+}
+
+// clearDiagnostics empties the backend's diagnostics area, so that SHOW
+// WARNINGS and SHOW ERRORS cannot return the messages scrubErr drops.
+func (e *hushEngine) clearDiagnostics() {
+	_, _ = e.be.Execute("DO 0")
+}
+
+func (e *hushEngine) runPlan(plan *sqlx.Plan, args []any, text bool) (*mysql.Result, error) {
 	e.stats = revealStats{}
 	e.mail = nil
 	switch {
@@ -1045,6 +1071,9 @@ func (e *hushEngine) mask(r *mysql.Result, res *sqlx.Result, binaryRows bool) (*
 func (e *hushEngine) reveal(col *sqlx.Sensitive, subject string) bool {
 	c := e.claims
 	if c == nil || !c.ValidAt(e.sh.opt.Now()) {
+		return false
+	}
+	if c.Tbl != "" && !strings.EqualFold(c.Tbl, col.Table) {
 		return false
 	}
 	if subtle.ConstantTimeCompare([]byte(c.Sub), []byte(subject)) != 1 {

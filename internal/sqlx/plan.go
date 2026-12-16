@@ -17,6 +17,9 @@ const (
 	HiddenSubject = "__hush_subj"
 	// BidxSuffix names a sensitive column's blind-index column.
 	BidxSuffix = "__bidx"
+	// ReservedVarPrefix starts the names of the session variables the server
+	// uses; clients may not reference them.
+	ReservedVarPrefix = "__hush"
 )
 
 // Reject is a classification refusal. Msg never contains literals.
@@ -183,6 +186,7 @@ type Subject struct {
 	Column        string
 	Kind          SubjectKind
 	AutoIncrement bool
+	Type          string // as SHOW COLUMNS reports it
 }
 
 type InsertPlan struct {
@@ -206,6 +210,25 @@ type InsertRow struct {
 type UpdatePlan struct {
 	Select Stmt
 	Row    Stmt
+}
+
+// intBits is the storage width of an integer column type.
+func intBits(typ string) int {
+	t := strings.ToLower(strings.TrimSpace(typ))
+	if i := strings.IndexAny(t, "( "); i >= 0 {
+		t = t[:i]
+	}
+	switch t {
+	case "tinyint":
+		return 8
+	case "smallint":
+		return 16
+	case "mediumint":
+		return 24
+	case "int", "integer":
+		return 32
+	}
+	return 64
 }
 
 func subjectKind(typ string) SubjectKind {

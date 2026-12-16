@@ -35,4 +35,26 @@ $C exec -T mysql rm -f "$MARKERS" /tmp/hush-m4-dump.sql
 [ "$rc" -eq 1 ] || fail "marker plaintext in mysqldump (grep rc=$rc)"
 echo "byte search: mysqldump clean"
 
+# --- final review (SPEC §10): bypass probes, typing, write paths, actions, enforce mode, resources ---
+$C --profile test build -q security-review >/dev/null || fail "build security-review"
+run_review() { # phase [extra docker args...]
+  local phase=$1 out rc=0; shift
+  out=$($C --profile test run --rm --no-deps -T "$@" security-review "$phase" 2>&1) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "$out" | grep -v '^PASS ' | head -60
+    fail "security-review $phase"
+  fi
+  echo "$out" | grep '^INFO ' || true
+  echo "security-review $phase: $(echo "$out" | grep -c '^PASS ') passed"
+}
+run_review main
+run_review learn
+# The shape registry is read at start-up: restart the enforce server to load the learned shapes.
+$C --profile test up -d --force-recreate --no-deps --wait hushsql-enforce >/dev/null 2>&1 || fail "start hushsql-enforce"
+run_review enforce -e HUSH_HOST=hushsql-enforce
+for f in "$AUDIT" /var/lib/hushsql/audit-enforce.jsonl; do
+  $C exec -T hushsql hushsql audit verify "$f" >/dev/null || fail "audit verify $f after review"
+done
+echo "audit verify after review: ok"
+
 echo "GATE 4 PASS"

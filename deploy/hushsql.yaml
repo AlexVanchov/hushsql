@@ -13,6 +13,10 @@ tables:
     sensitive:
       email: {normalize: email, mask: email}
       phone: {normalize: digits, mask: last4}
+  review_accounts:
+    subject: id
+    sensitive:
+      email: {normalize: email, mask: email}
 roles:
   app: {plaintext_budget: 200/min}
   mailer: {actions: [SEND_MAIL], plaintext_budget: 0}

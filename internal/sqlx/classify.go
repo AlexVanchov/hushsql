@@ -63,6 +63,9 @@ func Classify(sql string, pol *policy.Policy, schema SchemaFunc) (plan *Plan, er
 	if mentionsToken(text) > 0 {
 		return rejectPlan(unparseable("subject token used in an unsupported position")), nil
 	}
+	if r := reservedNames(stmts[0]); r != nil {
+		return rejectPlan(r), nil
+	}
 	c = &classifier{pol: pol, schema: schema, stmt: stmts[0]}
 	plan, err = c.run()
 	if err != nil {
@@ -72,6 +75,44 @@ func Classify(sql string, pol *policy.Policy, schema SchemaFunc) (plan *Plan, er
 		return nil, err
 	}
 	return plan, nil
+}
+
+// reservedNames rejects user variables the server uses or that MySQL may
+// fold onto them (it compares user variable names accent-insensitively), and
+// the table that shows every session's user variables.
+// hiddenTables show other sessions' user variables, backend error messages
+// or locked index values, which can hold blind indexes.
+var hiddenTables = map[string]bool{
+	"user_variables_by_thread":       true,
+	"events_statements_current":      true,
+	"events_statements_history":      true,
+	"events_statements_history_long": true,
+	"data_locks":                     true,
+}
+
+func reservedNames(stmt ast.StmtNode) *Reject {
+	f := collect(stmt)
+	for _, v := range f.userVars {
+		l := strings.TrimRight(strings.ToLower(v), " ") // MySQL ignores trailing spaces in names
+		if !isASCII(v) || strings.HasPrefix(l, ReservedVarPrefix) || l == TokenVar {
+			return unparseable("user variable name not allowed")
+		}
+	}
+	for _, tn := range f.tables {
+		if hiddenTables[tn.Name.L] {
+			return unparseable("table not allowed")
+		}
+	}
+	return nil
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 func parseOne(sql string) (ast.StmtNode, error) {

@@ -153,3 +153,25 @@ func TestNewVerifier(t *testing.T) {
 		t.Fatal("missing file accepted")
 	}
 }
+
+// Review finding 4: the optional tbl claim.
+func TestReviewTableClaim(t *testing.T) {
+	priv, _, v := keys(t)
+	c, err := v.Verify(sign(priv, hdrOK, `{"sub":"5","exp":1800000060,"tbl":"Customers"}`), now)
+	if err != nil || c.Tbl != "Customers" {
+		t.Fatalf("tbl claim: %+v %v", c, err)
+	}
+	if c, err := v.Verify(sign(priv, hdrOK, `{"sub":"5","exp":1800000060}`), now); err != nil || c.Tbl != "" {
+		t.Fatalf("no tbl claim: %+v %v", c, err)
+	}
+	for _, pl := range []string{
+		`{"sub":"5","exp":1800000060,"tbl":""}`,
+		`{"sub":"5","exp":1800000060,"tbl":5}`,
+		`{"sub":"5","exp":1800000060,"tbl":null}`,
+		`{"sub":"5","exp":1800000060,"tbl":["customers"]}`,
+	} {
+		if _, err := v.Verify(sign(priv, hdrOK, pl), now); err == nil {
+			t.Errorf("accepted %s", pl)
+		}
+	}
+}

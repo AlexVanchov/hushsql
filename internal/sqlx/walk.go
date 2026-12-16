@@ -20,6 +20,7 @@ type facts struct {
 	natural  bool
 	sendMail []*ast.FuncCallExpr
 	aliases  []string // lower-cased select-field, table and derived-column aliases
+	userVars []string // user variable names, as written
 }
 
 var (
@@ -93,6 +94,14 @@ func (f *facts) note(x any) {
 	case *ast.FuncCallExpr:
 		if n.FnName.L == sendMailName {
 			f.sendMail = append(f.sendMail, n)
+		}
+	case *ast.VariableExpr:
+		if !n.IsSystem {
+			f.userVars = append(f.userVars, n.Name)
+		}
+	case *ast.VariableAssignment:
+		if !n.IsSystem {
+			f.userVars = append(f.userVars, n.Name)
 		}
 	case *ast.Join:
 		if n.NaturalJoin {

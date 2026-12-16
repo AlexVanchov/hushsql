@@ -58,3 +58,6 @@
 - D43 TiDB parser pinned to commit 1869807c5fdb (2026-09-23): newer commits need Go 1.27.
 - D44 M1 limits accepted: no TLS on the client side, no COM_RESET_CONNECTION / COM_CHANGE_USER, OK-packet info string and CLIENT_FOUND_ROWS not relayed, results fully buffered.
 - D45 Gates are hermetic: gate-0 removes this project's containers and volumes first, so the raw-dump search never sees data from earlier runs.
+- D46 M2 stricter-than-planned rules: `/*T!` comments, `HIGH_NOT_PRECEDENCE` and handshake charsets outside D33 → `HSH004`; RENAME, `INSERT/UPDATE IGNORE` and non-VARCHAR/CHAR sensitive columns in CREATE TABLE on protected tables → `HSH001`; an explicit subject value must be in canonical form.
+- D47 Audit outcomes: `ok` (write/DDL), `masked`, `revealed`, `HSH003` (over budget), `rejected:HSHnnn`, `queued`/`failed` (actions). `subject` is the session token's `sub` or empty.
+- D48 `last4` mask hides values of four characters or fewer entirely.

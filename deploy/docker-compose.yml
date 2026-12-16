@@ -33,6 +33,36 @@ services:
       retries: 20
       start_period: 2s
 
+  compat-go:
+    profiles: ["test"]
+    build:
+      context: ..
+      dockerfile: test/compat/go/Dockerfile
+    environment: &hush-env
+      HUSH_HOST: ${HUSH_HOST:-hushsql}
+      HUSH_PORT: ${HUSH_PORT:-3306}
+      HUSH_USER: ${HUSH_USER:-app}
+      HUSH_PASSWORD: ${HUSH_PASSWORD:-app-pass}
+      HUSH_DB: ${HUSH_DB:-hushtest}
+
+  compat-php:
+    profiles: ["test"]
+    build:
+      context: ../test/compat/php
+    environment: *hush-env
+
+  compat-node:
+    profiles: ["test"]
+    build:
+      context: ../test/compat/node
+    environment: *hush-env
+
+  compat-laravel:
+    profiles: ["test"]
+    build:
+      context: ../test/compat/laravel
+    environment: *hush-env
+
 volumes:
   mysql-data:
   hushsql-data:

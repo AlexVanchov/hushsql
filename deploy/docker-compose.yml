@@ -1,0 +1,38 @@
+name: hushsql
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: hush-test-root
+      MYSQL_DATABASE: hushtest
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-phush-test-root"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 10s
+
+  hushsql:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      mysql:
+        condition: service_healthy
+    volumes:
+      - ./hushsql.yaml:/etc/hushsql/hushsql.yaml:ro
+      - ./secrets:/etc/hushsql/secrets:ro
+      - hushsql-data:/var/lib/hushsql
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3306"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 2s
+
+volumes:
+  mysql-data:
+  hushsql-data:

@@ -1,0 +1,25 @@
+listen: ":3306"
+backend: {dsn: "root:CHANGE_ME@tcp(127.0.0.1:3306)/"}
+keys: {provider: file, path: ./master.key}
+subject_tokens: {alg: EdDSA, public_key: ./auth.pub}
+users:
+  app: {password: CHANGE_ME, role: app}
+  mailer: {password: CHANGE_ME, role: mailer}
+  plain: {password: CHANGE_ME, role: plain}
+tables:
+  customers:
+    subject: id
+    sensitive:
+      email: {normalize: email, mask: email}
+      phone: {normalize: digits, mask: last4}
+roles:
+  app: {plaintext_budget: 200/min}
+  mailer: {actions: [SEND_MAIL], plaintext_budget: 0}
+  plain: {plaintext_budget: 0}
+shapes: {mode: learn, file: ./shapes.json}
+audit: {path: ./audit.jsonl}
+smtp:
+  host: 127.0.0.1:25
+  from: noreply@hushsql.test
+  templates:
+    welcome: {subject: "Welcome", body: "Hello {{name}}"}

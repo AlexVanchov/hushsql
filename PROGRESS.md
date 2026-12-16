@@ -1,0 +1,11 @@
+# Progress
+
+Gate attempts are counted per milestone; 3 failed attempts after fixes ends the run (SPEC §3).
+
+- [ ] M0 Scaffold — `make gate-0` (attempts: 0)
+- [ ] M1 Pass-through — `make gate-1` (attempts: 0)
+- [ ] M2 Sensitive columns — `make gate-2` (attempts: 0)
+- [ ] M3 Presence, budgets, shapes, audit — `make gate-3` (attempts: 0)
+- [ ] M4 Actions — `make gate-4` (attempts: 0)
+- [ ] M5 Interfaces only (no gate)
+- [ ] Final review (SPEC §10) and `REPORT.md`

@@ -1,0 +1,19 @@
+# secrets and generated key material: never commit
+*.key
+*.pem
+*.priv
+.env
+.env.*
+!.env.example
+master.key
+auth.pub
+/secrets/
+/tmp/
+/bin/
+/dist/
+*.log
+audit.jsonl
+shapes.json
+/test/compat/laravel/app/
+node_modules/
+vendor/

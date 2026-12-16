@@ -56,3 +56,4 @@
 - D41 `SEND_MAIL(col, 'tpl'[, json])` only as a select-list item of a simple SELECT (D25); needs role action `SEND_MAIL`, else `HSH006`. Recipient must parse as one address; CR/LF rejected; templates come from the policy file and substitute only caller JSON keys (`{{key}}`), never the column value. Returns `queued` or `failed` per row. No token or budget needed; every call is audited.
 - D42 Error codes: `HSH001` unsupported use of a sensitive column, `HSH002` unknown shape, `HSH003` budget (audit only), `HSH004` unparseable/unclassifiable, `HSH005` invalid subject token, `HSH006` action not permitted. All as MySQL error 1105, SQLSTATE `HY000`.
 - D43 TiDB parser pinned to commit 1869807c5fdb (2026-09-23): newer commits need Go 1.27.
+- D44 M1 limits accepted: no TLS on the client side, no COM_RESET_CONNECTION / COM_CHANGE_USER, OK-packet info string and CLIENT_FOUND_ROWS not relayed, results fully buffered.

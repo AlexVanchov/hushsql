@@ -1,18 +1,23 @@
 package wire
 
 import (
+	"crypto/subtle"
 	"errors"
+	"log"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"github.com/go-mysql-org/go-mysql/client"
 	"github.com/go-mysql-org/go-mysql/mysql"
 
+	"github.com/AlexVanchov/hushsql/internal/audit"
 	"github.com/AlexVanchov/hushsql/internal/crypt"
 	"github.com/AlexVanchov/hushsql/internal/policy"
 	"github.com/AlexVanchov/hushsql/internal/sqlx"
+	"github.com/AlexVanchov/hushsql/internal/subject"
 )
 
 const (
@@ -23,34 +28,57 @@ const (
 	sensitiveCollation = 255
 )
 
+// Options are the M3 components; a nil member turns its feature off
+// (no verifier: no token is ever valid; no budgets: nothing is revealed).
+type Options struct {
+	Verifier *subject.Verifier
+	Budgets  *policy.Budgets
+	Shapes   *policy.ShapeRegistry
+	Audit    *audit.Log
+	Now      func() time.Time
+}
+
 // shared is the state common to all sessions of a server.
 type shared struct {
 	pol *policy.Policy
 	cr  *crypt.Engine
+	opt Options
 	gen atomic.Uint64 // bumped by every DDL statement (D22)
 }
 
 // NewEngineFactory returns the session engine for pol: pass-through when no
 // table is protected, else the classifying engine.
-func NewEngineFactory(pol *policy.Policy, cr *crypt.Engine) EngineFactory {
+func NewEngineFactory(pol *policy.Policy, cr *crypt.Engine, opt Options) EngineFactory {
 	if pol == nil || len(pol.Tables) == 0 {
 		return PassThrough
 	}
-	sh := &shared{pol: pol, cr: cr}
+	if opt.Now == nil {
+		opt.Now = time.Now
+	}
+	sh := &shared{pol: pol, cr: cr, opt: opt}
 	return func(s *Session) (Engine, error) {
 		if cr == nil {
 			return nil, mysql.NewError(mysql.ER_UNKNOWN_ERROR, "hushsql: no key provider")
 		}
-		return &hushEngine{sh: sh, sess: s, be: s.Backend.Conn, cache: map[string][]sqlx.Column{}}, nil
+		return &hushEngine{sh: sh, sess: s, role: s.Role, be: s.Backend.Conn, cache: map[string][]sqlx.Column{}}, nil
 	}
 }
 
 type hushEngine struct {
-	sh    *shared
-	sess  *Session
-	be    *client.Conn
-	cache map[string][]sqlx.Column
-	gen   uint64
+	sh     *shared
+	sess   *Session
+	role   string
+	be     *client.Conn
+	cache  map[string][]sqlx.Column
+	gen    uint64
+	claims *subject.Claims
+	stats  revealStats
+}
+
+// revealStats describe the reveal decisions of the running statement.
+type revealStats struct {
+	revealed int
+	denied   bool // a reveal was refused only for lack of budget
 }
 
 type hushStmt struct {
@@ -73,17 +101,136 @@ func toClientErr(err error) error {
 }
 
 // classify is the one place every statement's classification passes
-// through; shape checks and audit records attach here.
+// through: shapes are checked and rejections audited here.
 func (e *hushEngine) classify(sql string) (*sqlx.Plan, error) {
 	plan, err := sqlx.Classify(sql, e.sh.pol, e.columns)
 	if err != nil {
 		return nil, err
 	}
+	if reg := e.sh.opt.Shapes; reg != nil {
+		if reg.Mode() == policy.ShapesEnforce {
+			if !reg.Known(e.role, plan.Shape) {
+				return plan, e.reject(plan, &sqlx.Reject{Code: sqlx.CodeUnknownShape, Msg: "unknown statement shape"})
+			}
+		} else if plan.Action != sqlx.ActionReject {
+			if err := reg.Learn(e.role, plan.Shape); err != nil {
+				log.Printf("hushsql: shape registry: %v", err)
+				return nil, errShapes
+			}
+		}
+	}
 	if plan.Action == sqlx.ActionReject {
-		return plan, hshErr(plan.Reject)
+		return plan, e.reject(plan, plan.Reject)
 	}
 	return plan, nil
 }
+
+var (
+	errShapes = mysql.NewError(mysql.ER_UNKNOWN_ERROR, "hushsql: shape registry unavailable")
+	errAudit  = mysql.NewError(mysql.ER_UNKNOWN_ERROR, "hushsql: audit log unavailable")
+)
+
+// reject audits a rejection and returns its client error.
+func (e *hushEngine) reject(plan *sqlx.Plan, r *sqlx.Reject) error {
+	if err := e.audit(plan, "rejected:"+r.Code); err != nil {
+		return err
+	}
+	return hshErr(r)
+}
+
+// audit appends one entry for plan; a failure fails the statement.
+func (e *hushEngine) audit(plan *sqlx.Plan, outcome string) error {
+	l := e.sh.opt.Audit
+	if l == nil {
+		return nil
+	}
+	ent := audit.Entry{Role: e.role, Shape: plan.Shape, Table: strings.Join(plan.Tables, ","), Outcome: outcome}
+	for _, c := range plan.Sensitive {
+		if len(plan.Tables) == 1 {
+			c = strings.TrimPrefix(c, plan.Tables[0]+".")
+		}
+		ent.Columns = append(ent.Columns, c)
+	}
+	if e.claims != nil {
+		ent.Subject = e.claims.Sub
+	}
+	if err := l.Append(ent); err != nil {
+		log.Printf("hushsql: %v", err)
+		return errAudit
+	}
+	return nil
+}
+
+// finish audits a statement that touched a protected table (D40, D47).
+func (e *hushEngine) finish(plan *sqlx.Plan, r *mysql.Result, err error) (*mysql.Result, error) {
+	if err != nil {
+		var rj *sqlx.Reject
+		if errors.As(err, &rj) {
+			return nil, e.reject(plan, rj)
+		}
+		return nil, err
+	}
+	if len(plan.Tables) == 0 {
+		return r, nil
+	}
+	outcome := "ok"
+	if plan.Stmt != nil && plan.Stmt.Result != nil {
+		outcome = "masked"
+		if e.stats.revealed > 0 {
+			outcome = "revealed"
+		}
+	}
+	if err := e.audit(plan, outcome); err != nil {
+		return nil, err
+	}
+	if e.stats.denied {
+		if err := e.audit(plan, sqlx.CodeBudget); err != nil {
+			return nil, err
+		}
+	}
+	return r, nil
+}
+
+// setToken is D37: the token is verified here and never forwarded.
+func (e *hushEngine) setToken(plan *sqlx.Plan, args []any) (*mysql.Result, error) {
+	e.claims = nil
+	v, err := plan.Token.Resolve(args)
+	if err != nil {
+		var rj *sqlx.Reject
+		if errors.As(err, &rj) {
+			return nil, e.reject(plan, rj)
+		}
+		return nil, err
+	}
+	tok := ""
+	switch v.(type) {
+	case nil, string, []byte, mysql.TypedBytes:
+		b, _, err := sqlx.SensitiveBytes(v)
+		if err != nil {
+			return nil, e.reject(plan, errBadToken)
+		}
+		tok = string(b)
+	default:
+		return nil, e.reject(plan, errBadToken)
+	}
+	if tok != "" {
+		c, err := e.sh.opt.Verifier.Verify(tok, e.sh.opt.Now())
+		if err != nil {
+			return nil, e.reject(plan, errBadToken)
+		}
+		e.claims = c
+	}
+	var st uint16
+	if e.be.IsAutoCommit() {
+		st |= mysql.SERVER_STATUS_AUTOCOMMIT
+	}
+	if e.be.IsInTransaction() {
+		st |= mysql.SERVER_STATUS_IN_TRANS
+	}
+	return &mysql.Result{Status: st}, nil
+}
+
+var errBadToken = &sqlx.Reject{Code: sqlx.CodeBadToken, Msg: "invalid subject token"}
 
 func (e *hushEngine) after(plan *sqlx.Plan) {
 	if plan.DDL {
@@ -146,13 +293,17 @@ func (e *hushEngine) Query(sql string) (*mysql.Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	if plan.Action == sqlx.ActionPass {
+	switch plan.Action {
+	case sqlx.ActionToken:
+		return e.setToken(plan, nil)
+	case sqlx.ActionPass:
 		r, err := e.be.Execute(sql)
 		e.after(plan)
 		return r, err
 	}
 	r, err := e.run(plan, nil, true)
 	e.after(plan)
+	r, err = e.finish(plan, r, err)
 	return r, toClientErr(err)
 }
 
@@ -170,7 +321,7 @@ func (e *hushEngine) Prepare(sql string) (*Prepared, error) {
 	}
 	h := &hushStmt{sql: sql, plan: plan, gen: e.sh.gen.Load()}
 	p := &Prepared{Params: plan.Params, Handle: h}
-	if plan.Stmt == nil {
+	if plan.Action == sqlx.ActionToken || plan.Stmt == nil {
 		return p, nil
 	}
 	st, err := e.be.Prepare(plan.Stmt.SQL)
@@ -214,6 +365,9 @@ func (e *hushEngine) Execute(ps *Prepared, args []any) (*mysql.Result, error) {
 		return nil, mysql.NewDefaultError(mysql.ER_WRONG_ARGUMENTS, "mysqld_stmt_execute")
 	}
 	plan := h.plan
+	if plan.Action == sqlx.ActionToken {
+		return e.setToken(plan, args)
+	}
 	if g := e.sh.gen.Load(); g != h.gen {
 		np, err := e.classify(h.sql)
 		if err != nil {
@@ -226,6 +380,7 @@ func (e *hushEngine) Execute(ps *Prepared, args []any) (*mysql.Result, error) {
 	}
 	r, err := e.run(plan, args, false)
 	e.after(plan)
+	r, err = e.finish(plan, r, err)
 	return r, toClientErr(err)
 }
 
@@ -244,6 +399,7 @@ func (e *hushEngine) CloseStmt(ps *Prepared) error {
 }
 
 func (e *hushEngine) run(plan *sqlx.Plan, args []any, text bool) (*mysql.Result, error) {
+	e.stats = revealStats{}
 	switch {
 	case plan.Insert != nil:
 		return e.runInsert(plan.Insert, args)
@@ -643,9 +799,22 @@ func (e *hushEngine) mask(r *mysql.Result, res *sqlx.Result, binaryRows bool) (*
 	}, nil
 }
 
-// reveal decides whether a cell is shown in plaintext; M2 never reveals.
+// reveal decides whether a decrypted cell is shown in plaintext (D38): a
+// token valid now, its sub equal to the row subject, and a budget unit.
 func (e *hushEngine) reveal(col *sqlx.Sensitive, subject string) bool {
-	return false
+	c := e.claims
+	if c == nil || !c.ValidAt(e.sh.opt.Now()) {
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(c.Sub), []byte(subject)) != 1 {
+		return false
+	}
+	if !e.sh.opt.Budgets.Take(e.role) {
+		e.stats.denied = true
+		return false
+	}
+	e.stats.revealed++
+	return true
 }
 
 // cellValue returns what the client sees for one stored sensitive cell.

@@ -18,9 +18,22 @@ var parsers = sync.Pool{New: func() any { return parser.New() }}
 // Classify parses one client statement and decides how it runs (see Plan).
 // A non-nil error is a schema lookup failure, returned unchanged.
 func Classify(sql string, pol *policy.Policy, schema SchemaFunc) (plan *Plan, err error) {
+	text := ShapeText(sql)
+	shape := shapeHash(text, nil)
+	var c *classifier
 	defer func() {
 		if r := recover(); r != nil {
 			plan, err = rejectPlan(unparseable("statement could not be classified")), nil
+		}
+		if plan != nil {
+			plan.Shape, plan.ShapeText = shape, text
+			if plan.Action == ActionReject && c != nil && c.plan != nil {
+				plan.Tables = c.plan.Tables
+				for k := range c.sens {
+					plan.Sensitive = append(plan.Sensitive, k)
+				}
+				sort.Strings(plan.Sensitive)
+			}
 		}
 	}()
 	if hasVersionComment(sql) {
@@ -35,7 +48,22 @@ func Classify(sql string, pol *policy.Policy, schema SchemaFunc) (plan *Plan, er
 	if len(stmts) != 1 {
 		return rejectPlan(unparseable("exactly one statement is required")), nil
 	}
-	c := &classifier{pol: pol, schema: schema, stmt: stmts[0]}
+	if odd := oddNames(stmts[0]); len(odd) > 0 {
+		shape = shapeHash(text, odd)
+	}
+	if tp, ok, terr := tokenPlan(stmts[0]); ok {
+		if terr != nil {
+			return rejectPlan(terr.(*Reject)), nil
+		}
+		if mentionsToken(text) != 1 {
+			return rejectPlan(unparseable("subject token used in an unsupported position")), nil
+		}
+		return tp, nil
+	}
+	if mentionsToken(text) > 0 {
+		return rejectPlan(unparseable("subject token used in an unsupported position")), nil
+	}
+	c = &classifier{pol: pol, schema: schema, stmt: stmts[0]}
 	plan, err = c.run()
 	if err != nil {
 		if r, ok := err.(*Reject); ok {

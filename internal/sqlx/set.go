@@ -22,7 +22,8 @@ var forbiddenModes = map[string]bool{
 	"HIGH_NOT_PRECEDENCE": true,
 }
 
-// checkSet applies D33 and rejects the subject token for now.
+// checkSet applies D33 and rejects the subject token in any SET that is
+// not a lone assignment of it (D37).
 func checkSet(s *ast.SetStmt) error {
 	for _, v := range s.Variables {
 		name := strings.ToLower(v.Name)
@@ -37,8 +38,8 @@ func checkSet(s *ast.SetStmt) error {
 				}
 			}
 		case !v.IsSystem:
-			if name == "subject_token" {
-				return unparseable("subject tokens are not supported yet")
+			if name == TokenVar {
+				return unparseable("subject token must be set on its own")
 			}
 		case name == "sql_mode":
 			if err := checkSQLMode(v.Value); err != nil {

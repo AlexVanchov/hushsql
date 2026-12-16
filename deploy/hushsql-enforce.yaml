@@ -1,0 +1,27 @@
+listen: ":3306"
+backend: {dsn: "root:hush-test-root@tcp(mysql:3306)/"}
+keys: {provider: file, path: /etc/hushsql/secrets/master.key}
+subject_tokens: {alg: EdDSA, public_key: /etc/hushsql/secrets/auth.pub}
+users:
+  app: {password: app-pass, role: app}
+  mailer: {password: mailer-pass, role: mailer}
+  plain: {password: plain-pass, role: plain}
+  low: {password: low-pass, role: low}
+tables:
+  customers:
+    subject: id
+    sensitive:
+      email: {normalize: email, mask: email}
+      phone: {normalize: digits, mask: last4}
+roles:
+  app: {plaintext_budget: 200/min}
+  mailer: {actions: [SEND_MAIL], plaintext_budget: 0}
+  plain: {plaintext_budget: 0}
+  low: {plaintext_budget: 3/min}
+shapes: {mode: enforce, file: /var/lib/hushsql/shapes.json}
+audit: {path: /var/lib/hushsql/audit-enforce.jsonl}
+smtp:
+  host: mailsink:1025
+  from: noreply@hushsql.test
+  templates:
+    welcome: {subject: "Welcome", body: "Hello {{name}}"}

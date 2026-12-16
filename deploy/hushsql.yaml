@@ -6,6 +6,7 @@ users:
   app: {password: app-pass, role: app}
   mailer: {password: mailer-pass, role: mailer}
   plain: {password: plain-pass, role: plain}
+  low: {password: low-pass, role: low}
 tables:
   customers:
     subject: id
@@ -16,6 +17,7 @@ roles:
   app: {plaintext_budget: 200/min}
   mailer: {actions: [SEND_MAIL], plaintext_budget: 0}
   plain: {plaintext_budget: 0}
+  low: {plaintext_budget: 3/min}
 shapes: {mode: learn, file: /var/lib/hushsql/shapes.json}
 audit: {path: /var/lib/hushsql/audit.jsonl}
 smtp:

@@ -33,6 +33,25 @@ services:
       retries: 20
       start_period: 2s
 
+  hushsql-enforce:
+    profiles: ["test"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      mysql:
+        condition: service_healthy
+    volumes:
+      - ./hushsql-enforce.yaml:/etc/hushsql/hushsql.yaml:ro
+      - ./secrets:/etc/hushsql/secrets:ro
+      - hushsql-data:/var/lib/hushsql
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3306"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 2s
+
   compat-go:
     profiles: ["test"]
     build:
@@ -69,6 +88,18 @@ services:
       context: ..
       dockerfile: test/security/m2/Dockerfile
     environment: *hush-env
+
+  security-m3:
+    profiles: ["test"]
+    build:
+      context: ..
+      dockerfile: test/security/m3/Dockerfile
+    environment:
+      <<: *hush-env
+      HUSH_AUTH_KEY: /run/secrets/auth.key
+    volumes:
+      - ./secrets/auth.key:/run/secrets/auth.key:ro
+      - hushsql-data:/var/lib/hushsql:ro
 
   sens-go:
     profiles: ["test"]

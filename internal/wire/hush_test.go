@@ -2,13 +2,19 @@ package wire
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 
+	"github.com/AlexVanchov/hushsql/internal/audit"
 	"github.com/AlexVanchov/hushsql/internal/crypt"
 	"github.com/AlexVanchov/hushsql/internal/policy"
 	"github.com/AlexVanchov/hushsql/internal/sqlx"
+	"github.com/AlexVanchov/hushsql/internal/subject"
 )
 
 type testKeys struct{}
@@ -23,7 +29,7 @@ func field(name string, tp uint8, flag uint16, charset uint16) *mysql.Field {
 }
 
 func testEngine() *hushEngine {
-	return &hushEngine{sh: &shared{pol: &policy.Policy{}, cr: crypt.NewEngine(testKeys{})}}
+	return &hushEngine{sh: &shared{pol: &policy.Policy{}, cr: crypt.NewEngine(testKeys{}), opt: Options{Now: time.Now}}}
 }
 
 func TestMaskBinaryAndText(t *testing.T) {
@@ -129,8 +135,118 @@ func TestCellValue(t *testing.T) {
 }
 
 func TestFactoryPassThroughWithoutTables(t *testing.T) {
-	f := NewEngineFactory(&policy.Policy{}, nil)
+	f := NewEngineFactory(&policy.Policy{}, nil, Options{})
 	if _, ok := any(f).(EngineFactory); !ok {
 		t.Fatal("not a factory")
+	}
+}
+
+func TestReveal(t *testing.T) {
+	pol, err := policy.Parse([]byte("backend: {dsn: x@tcp(h)/}\nroles: {app: {plaintext_budget: 2/min}, zero: {plaintext_budget: 0}}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := time.Unix(1_800_000_000, 0)
+	now := func() time.Time { return clock }
+	e := testEngine()
+	e.role = "app"
+	e.sh.opt = Options{Budgets: policy.NewBudgets(pol, now), Now: now}
+	col := &sqlx.Sensitive{Table: "customers", Column: "phone", Mask: "last4"}
+	ct12, _ := e.sh.cr.Encrypt("customers", "phone", "12", []byte("+1 555 000 1234"))
+	ct13, _ := e.sh.cr.Encrypt("customers", "phone", "13", []byte("+1 555 000 9876"))
+
+	if got := e.cellValue(col, "12", ct12); got != "****1234" {
+		t.Fatalf("no token revealed: %q", got)
+	}
+	e.claims = &subject.Claims{Sub: "12", Exp: clock.Unix() + 120}
+	if got := e.cellValue(col, "13", ct13); got != "****9876" || e.stats.denied {
+		t.Fatalf("other subject revealed: %q", got)
+	}
+	if got := e.cellValue(col, "12", ct12); got != "+1 555 000 1234" || e.stats.revealed != 1 {
+		t.Fatalf("own subject not revealed: %q", got)
+	}
+	if got := e.cellValue(col, "12", ct12); got != "+1 555 000 1234" {
+		t.Fatalf("second unit: %q", got)
+	}
+	if got := e.cellValue(col, "12", ct12); got != "****1234" || !e.stats.denied {
+		t.Fatalf("over budget revealed: %q", got)
+	}
+	clock = clock.Add(time.Minute)
+	e.stats = revealStats{}
+	if got := e.cellValue(col, "12", ct12); got != "+1 555 000 1234" {
+		t.Fatalf("new window: %q", got)
+	}
+	clock = time.Unix(e.claims.Exp, 0)
+	if got := e.cellValue(col, "12", ct12); got != "****1234" || e.stats.denied {
+		t.Fatalf("expired token revealed: %q", got)
+	}
+	e.claims = &subject.Claims{Sub: "12", Exp: clock.Unix() + 10}
+	e.role = "zero"
+	if got := e.cellValue(col, "12", ct12); got != "****1234" {
+		t.Fatalf("zero budget revealed: %q", got)
+	}
+	e.role = "missing"
+	if got := e.cellValue(col, "12", ct12); got != "****1234" {
+		t.Fatalf("unknown role revealed: %q", got)
+	}
+	e.role = "app"
+	if got := e.cellValue(col, "12", []byte("garbage")); got != "****" {
+		t.Fatalf("garbage: %q", got)
+	}
+}
+
+func TestFinishAudit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	l, err := audit.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := testEngine()
+	e.role = "app"
+	e.sh.opt.Audit = l
+	e.claims = &subject.Claims{Sub: "7", Exp: 1}
+	sel := &sqlx.Plan{Shape: "s1", Tables: []string{"customers"}, Sensitive: []string{"customers.email"},
+		Stmt: &sqlx.Stmt{Result: &sqlx.Result{}}}
+	write := &sqlx.Plan{Shape: "s2", Tables: []string{"customers"}, Stmt: &sqlx.Stmt{}}
+	pass := &sqlx.Plan{Shape: "s3"}
+	r := &mysql.Result{}
+
+	e.stats = revealStats{}
+	if _, err := e.finish(sel, r, nil); err != nil {
+		t.Fatal(err)
+	}
+	e.stats = revealStats{revealed: 1, denied: true}
+	if _, err := e.finish(sel, r, nil); err != nil {
+		t.Fatal(err)
+	}
+	e.stats = revealStats{}
+	if _, err := e.finish(write, r, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.finish(pass, r, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.finish(sel, nil, &sqlx.Reject{Code: sqlx.CodeUnsupported, Msg: "x"}); err == nil {
+		t.Fatal("reject not returned")
+	}
+	_ = l.Close()
+	n, err := audit.Verify(path)
+	if err != nil || n != 5 {
+		t.Fatalf("verify: %d %v", n, err)
+	}
+	data, _ := os.ReadFile(path)
+	want := []string{`"outcome":"masked"`, `"outcome":"revealed"`, `"outcome":"HSH003"`, `"outcome":"ok"`, `"outcome":"rejected:HSH001"`}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	for i, w := range want {
+		if !strings.Contains(lines[i], w) || !strings.Contains(lines[i], `"subject":"7"`) || !strings.Contains(lines[i], `"role":"app"`) {
+			t.Errorf("line %d: %s, want %s", i, lines[i], w)
+		}
+	}
+	if !strings.Contains(lines[0], `"columns":["email"]`) || !strings.Contains(lines[0], `"table":"customers"`) {
+		t.Errorf("line 0: %s", lines[0])
+	}
+	// a failing audit log fails the statement
+	if _, err := e.finish(sel, r, nil); err == nil {
+		t.Fatal("closed audit log did not fail the statement")
 	}
 }

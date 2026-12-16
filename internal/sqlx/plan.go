@@ -5,8 +5,11 @@ package sqlx
 import "strings"
 
 const (
-	CodeUnsupported = "HSH001"
-	CodeUnparseable = "HSH004"
+	CodeUnsupported  = "HSH001"
+	CodeUnknownShape = "HSH002"
+	CodeBudget       = "HSH003"
+	CodeUnparseable  = "HSH004"
+	CodeBadToken     = "HSH005"
 
 	// HiddenSubject is the alias of the subject column added to SELECTs
 	// that return sensitive columns.
@@ -43,6 +46,7 @@ const (
 	ActionPass    Action = iota // send the client's bytes unchanged
 	ActionReject                // answer with Plan.Reject
 	ActionRewrite               // execute the plan
+	ActionToken                 // SET @subject_token: handled by the proxy, never forwarded
 )
 
 type Kind int
@@ -56,6 +60,7 @@ const (
 	KindDDL
 	KindSet
 	KindUse
+	KindSubjectToken
 )
 
 // Plan is the outcome of classifying one statement.
@@ -65,6 +70,9 @@ type Plan struct {
 	Kind   Kind
 	Params int // number of client '?' markers
 
+	Shape     string // hex fingerprint (D39); set on every plan
+	ShapeText string // literal-free normalized statement
+
 	Tables    []string // protected tables touched (policy names)
 	Sensitive []string // "table.column" of sensitive columns touched
 	DDL       bool     // invalidates cached schemas
@@ -72,6 +80,7 @@ type Plan struct {
 	Stmt   *Stmt // single backend statement (select, delete, plain update, DDL)
 	Insert *InsertPlan
 	Update *UpdatePlan
+	Token  *Value // ActionToken: the token value (NULL or '' clears)
 }
 
 // Stmt is one backend statement with '?' placeholders.

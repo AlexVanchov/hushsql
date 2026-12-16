@@ -11,9 +11,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/AlexVanchov/hushsql/internal/audit"
 	"github.com/AlexVanchov/hushsql/internal/backend"
 	"github.com/AlexVanchov/hushsql/internal/crypt"
 	"github.com/AlexVanchov/hushsql/internal/policy"
+	"github.com/AlexVanchov/hushsql/internal/subject"
 	"github.com/AlexVanchov/hushsql/internal/wire"
 )
 
@@ -32,6 +34,16 @@ func main() {
 			usage()
 		}
 		err = crypt.GenerateKeyFile(args[0])
+	case "audit":
+		if len(args) != 2 || args[0] != "verify" {
+			usage()
+		}
+		n, verr := audit.Verify(args[1])
+		if verr != nil {
+			fmt.Println(verr)
+			os.Exit(1)
+		}
+		fmt.Printf("OK %d entries\n", n)
 	default:
 		usage()
 	}
@@ -41,7 +53,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintf(os.Stderr, "usage: hushsql [serve] -config <path> | hushsql keygen <path>\n")
+	fmt.Fprintf(os.Stderr, "usage: hushsql [serve] -config <path> | hushsql keygen <path> | hushsql audit verify <path>\n")
 	os.Exit(2)
 }
 
@@ -67,10 +79,32 @@ func serve(args []string) error {
 		}
 		cr = crypt.NewEngine(kp)
 	}
-	srv, err := wire.New(pol, backend.NewPool(bcfg), wire.NewEngineFactory(pol, cr))
+	if m := os.Getenv("HUSHSQL_SHAPES_MODE"); m != "" {
+		if m != policy.ShapesLearn && m != policy.ShapesEnforce {
+			return fmt.Errorf("HUSHSQL_SHAPES_MODE %q is not learn or enforce", m)
+		}
+		pol.Shapes.Mode = m
+	}
+	opt := wire.Options{Budgets: policy.NewBudgets(pol, nil)}
+	if pol.SubjectTokens.PublicKey != "" {
+		if opt.Verifier, err = subject.NewVerifier(pol.SubjectTokens.PublicKey); err != nil {
+			return fmt.Errorf("subject_tokens: %w", err)
+		}
+	}
+	if opt.Shapes, err = policy.OpenShapes(pol.Shapes.File, pol.Shapes.Mode); err != nil {
+		return err
+	}
+	if pol.Audit.Path != "" {
+		if opt.Audit, err = audit.Open(pol.Audit.Path); err != nil {
+			return err
+		}
+		defer opt.Audit.Close()
+	}
+	srv, err := wire.New(pol, backend.NewPool(bcfg), wire.NewEngineFactory(pol, cr, opt))
 	if err != nil {
 		return err
 	}
+	log.Printf("hushsql: shapes %s", pol.Shapes.Mode)
 	ln, err := net.Listen("tcp", pol.Listen)
 	if err != nil {
 		return err

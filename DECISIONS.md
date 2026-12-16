@@ -61,3 +61,5 @@
 - D46 M2 stricter-than-planned rules: `/*T!` comments, `HIGH_NOT_PRECEDENCE` and handshake charsets outside D33 → `HSH004`; RENAME, `INSERT/UPDATE IGNORE` and non-VARCHAR/CHAR sensitive columns in CREATE TABLE on protected tables → `HSH001`; an explicit subject value must be in canonical form.
 - D47 Audit outcomes: `ok` (write/DDL), `masked`, `revealed`, `HSH003` (over budget), `rejected:HSHnnn`, `queued`/`failed` (actions). `subject` is the session token's `sub` or empty.
 - D48 `last4` mask hides values of four characters or fewer entirely.
+- D49 M3 behaviour: over budget writes an `HSH003` audit line in addition to the statement's `masked`/`revealed` line; a budget-0 role reading its own row also logs `HSH003`; in enforce mode an unknown shape is rejected `HSH002` before any `HSH001`/`HSH004` verdict.
+- D50 With no protected tables in the policy the server is a plain pass-through: no shapes, no audit.

@@ -63,6 +63,38 @@ services:
       context: ../test/compat/laravel
     environment: *hush-env
 
+  security-m2:
+    profiles: ["test"]
+    build:
+      context: ..
+      dockerfile: test/security/m2/Dockerfile
+    environment: *hush-env
+
+  sens-go:
+    profiles: ["test"]
+    build:
+      context: ..
+      dockerfile: test/compat/go/Dockerfile
+    environment:
+      <<: *hush-env
+      HUSH_SENSITIVE: "1"
+
+  sens-php:
+    profiles: ["test"]
+    build:
+      context: ../test/compat/php
+    environment:
+      <<: *hush-env
+      HUSH_SENSITIVE: "1"
+
+  sens-node:
+    profiles: ["test"]
+    build:
+      context: ../test/compat/node
+    environment:
+      <<: *hush-env
+      HUSH_SENSITIVE: "1"
+
 volumes:
   mysql-data:
   hushsql-data:

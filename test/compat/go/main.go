@@ -10,6 +10,8 @@ import (
 	"github.com/go-sql-driver/mysql"
 )
 
+type mysqlError = mysql.MySQLError
+
 func env(k, d string) string {
 	if v := os.Getenv(k); v != "" {
 		return v
@@ -258,4 +260,8 @@ func main() {
 		}
 		return nil
 	}())
+
+	if os.Getenv("HUSH_SENSITIVE") == "1" {
+		sensitive()
+	}
 }

@@ -119,5 +119,74 @@ function ensure(ok, msg) {
     throw new Error('no error raised');
   });
 
+  if (process.env.HUSH_SENSITIVE === '1') {
+    const email1 = 'zq7m-drvnode@hushmark-drv.test';
+    const email2 = 'zq7m-drvnode2@hushmark-drv.test';
+    const phone1 = '+1 (555) 908-3001';
+    const phone2 = '+1 (555) 908-3002';
+    const idsOf = async (sql, args) => (await conn.execute(sql, args || []))[0].map((r) => Number(r.id));
+
+    await check('sens_create', async () => {
+      await conn.query('DROP TABLE IF EXISTS customers');
+      await conn.query('CREATE TABLE customers (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100), email VARCHAR(255), phone VARCHAR(32), created_at DATETIME, balance DECIMAL(10,2), note TEXT NULL)');
+    });
+
+    await check('sens_insert_prepared', async () => {
+      const sql = 'INSERT INTO customers (id, name, email, phone, created_at, balance, note) VALUES (?, ?, ?, ?, ?, ?, ?)';
+      const [r1] = await conn.execute(sql, [3001, 'Drv Node', email1, phone1, '2026-02-03 04:05:06', '7.25', null]);
+      ensure(r1.affectedRows === 1, 'affectedRows ' + r1.affectedRows);
+      await conn.execute(sql, [3002, 'Drv Node Null', null, null, '2026-02-03 04:05:07', '0.00', 'n']);
+    });
+
+    await check('sens_lookup_by_email', async () => {
+      ensure(JSON.stringify(await idsOf('SELECT id FROM customers WHERE email = ?', [email1])) === '[3001]', 'prepared lookup');
+      const [rows] = await conn.query(`SELECT id FROM customers WHERE email = '${email1}'`);
+      ensure(rows.length === 1 && Number(rows[0].id) === 3001, 'text lookup');
+      ensure(JSON.stringify(await idsOf('SELECT id FROM customers WHERE phone = ?', ['1-555-908-3001'])) === '[3001]', 'phone format lookup');
+      ensure((await idsOf('SELECT id FROM customers WHERE email = ?', [email2])).length === 0, 'absent value found');
+    });
+
+    await check('sens_mask_on_read', async () => {
+      let [rows, fields] = await conn.execute('SELECT * FROM customers WHERE id = ?', [3001]);
+      ensure(JSON.stringify(fields.map((f) => f.name)) === JSON.stringify(['id', 'name', 'email', 'phone', 'created_at', 'balance', 'note']), 'columns ' + fields.map((f) => f.name));
+      let r = rows[0];
+      ensure(Number(r.id) === 3001 && r.name === 'Drv Node', 'plain columns ' + JSON.stringify(r));
+      ensure(r.email === '***@hushmark-drv.test' && r.phone === '****3001', 'masks ' + JSON.stringify(r));
+      ensure(String(r.balance) === '7.25' && r.note === null, 'types ' + JSON.stringify(r));
+      [rows] = await conn.query('SELECT * FROM customers WHERE id = 3001');
+      ensure(rows[0].email === '***@hushmark-drv.test' && rows[0].phone === '****3001', 'text masks ' + JSON.stringify(rows[0]));
+      [rows] = await conn.execute('SELECT email, phone FROM customers WHERE id = ?', [3002]);
+      ensure(rows[0].email === null && rows[0].phone === null, 'NULLs ' + JSON.stringify(rows[0]));
+    });
+
+    await check('sens_update_and_lookup', async () => {
+      let [r] = await conn.execute('UPDATE customers SET email = ? WHERE id = ?', [email2, 3001]);
+      ensure(r.affectedRows === 1, 'affectedRows ' + r.affectedRows);
+      ensure((await idsOf('SELECT id FROM customers WHERE email = ?', [email1])).length === 0, 'old value still found');
+      ensure(JSON.stringify(await idsOf('SELECT id FROM customers WHERE email = ?', [email2])) === '[3001]', 'new value not found');
+      [r] = await conn.execute('UPDATE customers SET phone = ? WHERE email = ?', [phone2, email2]);
+      ensure(r.affectedRows === 1, 'update by email affectedRows ' + r.affectedRows);
+      const [rows] = await conn.execute('SELECT phone FROM customers WHERE id = ?', [3001]);
+      ensure(rows[0].phone === '****3002', 'phone mask after update ' + rows[0].phone);
+    });
+
+    await check('sens_reject_order_by', async () => {
+      try {
+        await conn.query('SELECT id FROM customers ORDER BY email');
+      } catch (e) {
+        ensure(e.errno === 1105 && String(e.message).includes('HSH001:'), `got ${e.errno}: ${e.message}`);
+        return;
+      }
+      throw new Error('ORDER BY email was accepted');
+    });
+
+    await check('sens_delete_by_email', async () => {
+      const [r] = await conn.execute('DELETE FROM customers WHERE email = ?', [email2]);
+      ensure(r.affectedRows === 1, 'affectedRows ' + r.affectedRows);
+      ensure((await idsOf('SELECT id FROM customers WHERE email = ?', [email2])).length === 0, 'deleted row found');
+      ensure(JSON.stringify(await idsOf('SELECT id FROM customers WHERE id >= 3000 AND id < 4000')) === '[3002]', 'remaining rows');
+    });
+  }
+
   await conn.end();
 })();

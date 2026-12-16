@@ -1,0 +1,682 @@
+package wire
+
+import (
+	"errors"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"unicode/utf8"
+
+	"github.com/go-mysql-org/go-mysql/client"
+	"github.com/go-mysql-org/go-mysql/mysql"
+
+	"github.com/AlexVanchov/hushsql/internal/crypt"
+	"github.com/AlexVanchov/hushsql/internal/policy"
+	"github.com/AlexVanchov/hushsql/internal/sqlx"
+)
+
+const (
+	fullMask      = "****"
+	savepointName = "__hush_sp"
+	varPrefix     = "@__hush_p"
+	// utf8mb4_0900_ai_ci, the collation reported for sensitive columns (D35).
+	sensitiveCollation = 255
+)
+
+// shared is the state common to all sessions of a server.
+type shared struct {
+	pol *policy.Policy
+	cr  *crypt.Engine
+	gen atomic.Uint64 // bumped by every DDL statement (D22)
+}
+
+// NewEngineFactory returns the session engine for pol: pass-through when no
+// table is protected, else the classifying engine.
+func NewEngineFactory(pol *policy.Policy, cr *crypt.Engine) EngineFactory {
+	if pol == nil || len(pol.Tables) == 0 {
+		return PassThrough
+	}
+	sh := &shared{pol: pol, cr: cr}
+	return func(s *Session) (Engine, error) {
+		if cr == nil {
+			return nil, mysql.NewError(mysql.ER_UNKNOWN_ERROR, "hushsql: no key provider")
+		}
+		return &hushEngine{sh: sh, sess: s, be: s.Backend.Conn, cache: map[string][]sqlx.Column{}}, nil
+	}
+}
+
+type hushEngine struct {
+	sh    *shared
+	sess  *Session
+	be    *client.Conn
+	cache map[string][]sqlx.Column
+	gen   uint64
+}
+
+type hushStmt struct {
+	sql  string
+	plan *sqlx.Plan
+	gen  uint64
+}
+
+func hshErr(r *sqlx.Reject) error {
+	return mysql.NewError(mysql.ER_UNKNOWN_ERROR, r.Code+": "+r.Msg)
+}
+
+// toClientErr keeps MySQL errors and rejections, and hides everything else.
+func toClientErr(err error) error {
+	var r *sqlx.Reject
+	if errors.As(err, &r) {
+		return hshErr(r)
+	}
+	return err
+}
+
+// classify is the one place every statement's classification passes
+// through; shape checks and audit records attach here.
+func (e *hushEngine) classify(sql string) (*sqlx.Plan, error) {
+	plan, err := sqlx.Classify(sql, e.sh.pol, e.columns)
+	if err != nil {
+		return nil, err
+	}
+	if plan.Action == sqlx.ActionReject {
+		return plan, hshErr(plan.Reject)
+	}
+	return plan, nil
+}
+
+func (e *hushEngine) after(plan *sqlx.Plan) {
+	if plan.DDL {
+		e.sh.gen.Add(1)
+	}
+	if plan.Kind == sqlx.KindUse {
+		e.DBChanged()
+	}
+}
+
+// DBChanged drops cached schemas looked up without a schema qualifier.
+func (e *hushEngine) DBChanged() {
+	e.cache = map[string][]sqlx.Column{}
+}
+
+func (e *hushEngine) columns(schema, table string) ([]sqlx.Column, error) {
+	if g := e.sh.gen.Load(); g != e.gen {
+		e.cache = map[string][]sqlx.Column{}
+		e.gen = g
+	}
+	key := strings.ToLower(schema) + "." + strings.ToLower(table)
+	if cols, ok := e.cache[key]; ok {
+		return cols, nil
+	}
+	q := "SHOW COLUMNS FROM " + quoteIdent(table)
+	if schema != "" {
+		q += " FROM " + quoteIdent(schema)
+	}
+	r, err := e.be.Execute(q)
+	if err != nil {
+		return nil, err
+	}
+	if r.Resultset == nil {
+		return nil, mysql.NewError(mysql.ER_UNKNOWN_ERROR, "hushsql: schema lookup failed")
+	}
+	var cols []sqlx.Column
+	for i := range r.Values {
+		name, err1 := r.GetString(i, 0)
+		typ, err2 := r.GetString(i, 1)
+		extra, err3 := r.GetString(i, 5)
+		if err1 != nil || err2 != nil || err3 != nil {
+			return nil, mysql.NewError(mysql.ER_UNKNOWN_ERROR, "hushsql: schema lookup failed")
+		}
+		cols = append(cols, sqlx.Column{
+			Name:          name,
+			Type:          typ,
+			AutoIncrement: strings.Contains(strings.ToLower(extra), "auto_increment"),
+		})
+	}
+	e.cache[key] = cols
+	return cols, nil
+}
+
+func quoteIdent(s string) string {
+	return "`" + strings.ReplaceAll(s, "`", "``") + "`"
+}
+
+func (e *hushEngine) Query(sql string) (*mysql.Result, error) {
+	plan, err := e.classify(sql)
+	if err != nil {
+		return nil, err
+	}
+	if plan.Action == sqlx.ActionPass {
+		r, err := e.be.Execute(sql)
+		e.after(plan)
+		return r, err
+	}
+	r, err := e.run(plan, nil, true)
+	e.after(plan)
+	return r, toClientErr(err)
+}
+
+func (e *hushEngine) FieldList(table, wildcard string) ([]*mysql.Field, error) {
+	return e.be.FieldList(table, wildcard)
+}
+
+func (e *hushEngine) Prepare(sql string) (*Prepared, error) {
+	plan, err := e.classify(sql)
+	if err != nil {
+		return nil, err
+	}
+	if plan.Action == sqlx.ActionPass {
+		return (&passThrough{be: e.be}).Prepare(sql)
+	}
+	h := &hushStmt{sql: sql, plan: plan, gen: e.sh.gen.Load()}
+	p := &Prepared{Params: plan.Params, Handle: h}
+	if plan.Stmt == nil {
+		return p, nil
+	}
+	st, err := e.be.Prepare(plan.Stmt.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer st.Close()
+	if st.Params != len(plan.Stmt.Args) {
+		return nil, hshErr(&sqlx.Reject{Code: sqlx.CodeUnparseable, Msg: "statement could not be prepared"})
+	}
+	fields := st.RawColumnFields
+	if res := plan.Stmt.Result; res != nil {
+		if len(fields) != res.Hidden+1 {
+			return nil, hshErr(&sqlx.Reject{Code: sqlx.CodeUnparseable, Msg: "statement could not be prepared"})
+		}
+		out := make([][]byte, 0, res.Hidden)
+		for i := 0; i < res.Hidden; i++ {
+			if res.Cols[i] == nil {
+				out = append(out, fields[i])
+				continue
+			}
+			f := &mysql.Field{}
+			if err := f.Parse(fields[i]); err != nil {
+				return nil, err
+			}
+			out = append(out, sensitiveField(f, res.Cols[i]).Dump())
+		}
+		fields = out
+	}
+	p.Columns = len(fields)
+	p.ColumnFields = fields
+	return p, nil
+}
+
+func (e *hushEngine) Execute(ps *Prepared, args []any) (*mysql.Result, error) {
+	h, ok := ps.Handle.(*hushStmt)
+	if !ok {
+		return (&passThrough{be: e.be}).Execute(ps, args)
+	}
+	if len(args) != h.plan.Params {
+		return nil, mysql.NewDefaultError(mysql.ER_WRONG_ARGUMENTS, "mysqld_stmt_execute")
+	}
+	plan := h.plan
+	if g := e.sh.gen.Load(); g != h.gen {
+		np, err := e.classify(h.sql)
+		if err != nil {
+			return nil, err
+		}
+		if np.Action != sqlx.ActionRewrite || np.Params != plan.Params || columnCount(np) != columnCount(plan) {
+			return nil, mysql.NewDefaultError(mysql.ER_NEED_REPREPARE)
+		}
+		h.plan, h.gen, plan = np, g, np
+	}
+	r, err := e.run(plan, args, false)
+	e.after(plan)
+	return r, toClientErr(err)
+}
+
+func columnCount(p *sqlx.Plan) int {
+	if p.Stmt == nil || p.Stmt.Result == nil {
+		return -1
+	}
+	return len(p.Stmt.Result.Cols)
+}
+
+func (e *hushEngine) CloseStmt(ps *Prepared) error {
+	if _, ok := ps.Handle.(*hushStmt); ok {
+		return nil
+	}
+	return (&passThrough{be: e.be}).CloseStmt(ps)
+}
+
+func (e *hushEngine) run(plan *sqlx.Plan, args []any, text bool) (*mysql.Result, error) {
+	switch {
+	case plan.Insert != nil:
+		return e.runInsert(plan.Insert, args)
+	case plan.Update != nil:
+		return e.runUpdate(plan.Update, args)
+	case plan.Stmt != nil:
+		return e.runStmt(plan, plan.Stmt, args, text)
+	}
+	return nil, &sqlx.Reject{Code: sqlx.CodeUnparseable, Msg: "statement could not be classified"}
+}
+
+func (e *hushEngine) runStmt(plan *sqlx.Plan, st *sqlx.Stmt, args []any, text bool) (*mysql.Result, error) {
+	if err := e.check(st.Args, args); err != nil {
+		return nil, err
+	}
+	bargs, err := e.bind(st.Args, args, "")
+	if err != nil {
+		return nil, err
+	}
+	var r *mysql.Result
+	binaryRows := false
+	switch {
+	case text && len(bargs) == 0:
+		r, err = e.be.Execute(st.SQL)
+	case text && plan.Kind == sqlx.KindSelect:
+		r, err = e.viaVariables(st, bargs)
+	case text:
+		r, err = e.be.Execute(st.SQL, bargs...)
+	default:
+		r, err = e.execBinary(st.SQL, bargs)
+		binaryRows = true
+	}
+	if err != nil {
+		return nil, err
+	}
+	if st.Result != nil && r.Resultset != nil && len(r.Fields) > 0 {
+		return e.mask(r, st.Result, binaryRows)
+	}
+	return r, nil
+}
+
+func (e *hushEngine) execBinary(sql string, args []any) (*mysql.Result, error) {
+	st, err := e.be.Prepare(sql)
+	if err != nil {
+		return nil, err
+	}
+	r, err := st.Execute(args...)
+	cerr := st.Close()
+	if err != nil {
+		return nil, err
+	}
+	if cerr != nil {
+		return nil, cerr
+	}
+	return r, nil
+}
+
+// viaVariables runs a text-protocol SELECT that needs binary parameters: the
+// parameters go into session variables through a prepared SET, the query
+// runs as text so the client gets text rows, and the variables are cleared.
+func (e *hushEngine) viaVariables(st *sqlx.Stmt, args []any) (*mysql.Result, error) {
+	set := make([]string, len(args))
+	clear := make([]string, len(args))
+	var q strings.Builder
+	for i := range args {
+		name := varPrefix + strconv.Itoa(i)
+		set[i] = name + "=?"
+		clear[i] = name + "=NULL"
+		q.WriteString(st.Parts[i])
+		q.WriteString(name)
+	}
+	q.WriteString(st.Parts[len(args)])
+	if _, err := e.be.Execute("SET "+strings.Join(set, ","), args...); err != nil {
+		return nil, err
+	}
+	r, qerr := e.be.Execute(q.String())
+	_, cerr := e.be.Execute("SET " + strings.Join(clear, ","))
+	if qerr != nil {
+		return nil, qerr
+	}
+	if cerr != nil {
+		return nil, cerr
+	}
+	return r, nil
+}
+
+// check validates every sensitive value before anything is written.
+func (e *hushEngine) check(slots []sqlx.Arg, args []any) error {
+	for _, a := range slots {
+		if a.Kind != sqlx.ArgBidx && a.Kind != sqlx.ArgCipher {
+			continue
+		}
+		v, err := a.Value.Resolve(args)
+		if err != nil {
+			return err
+		}
+		b, null, err := sqlx.SensitiveBytes(v)
+		if err != nil || null {
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		if a.Kind == sqlx.ArgCipher {
+			if n, ok := sqlx.DeclaredLength(a.Col.Type); ok && utf8.RuneCount(b) > n {
+				return &sqlx.Reject{Code: sqlx.CodeUnsupported, Msg: "value too long for a sensitive column"}
+			}
+		}
+	}
+	return nil
+}
+
+// bind fills the backend parameters of a statement; subject is the row
+// subject used for ciphertexts and ArgSubject.
+func (e *hushEngine) bind(slots []sqlx.Arg, args []any, subject string) ([]any, error) {
+	out := make([]any, len(slots))
+	for i, a := range slots {
+		switch a.Kind {
+		case sqlx.ArgParam:
+			v, err := a.Value.Resolve(args)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = v
+		case sqlx.ArgSubject:
+			if subject == "" {
+				return nil, &sqlx.Reject{Code: sqlx.CodeUnsupported, Msg: "row has no subject"}
+			}
+			out[i] = subject
+		case sqlx.ArgBidx, sqlx.ArgCipher:
+			v, err := a.Value.Resolve(args)
+			if err != nil {
+				return nil, err
+			}
+			b, null, err := sqlx.SensitiveBytes(v)
+			if err != nil {
+				return nil, err
+			}
+			if null {
+				out[i] = nil
+				continue
+			}
+			if a.Kind == sqlx.ArgBidx {
+				norm, err := crypt.Normalize(a.Col.Normalize, string(b))
+				if err != nil {
+					return nil, &sqlx.Reject{Code: sqlx.CodeUnsupported, Msg: "value not allowed for a sensitive column"}
+				}
+				bidx, err := e.sh.cr.BlindIndex(a.Col.Table, a.Col.Column, []byte(norm))
+				if err != nil {
+					return nil, errCrypto
+				}
+				out[i] = bidx
+				continue
+			}
+			if subject == "" {
+				return nil, &sqlx.Reject{Code: sqlx.CodeUnsupported, Msg: "row has no subject"}
+			}
+			ct, err := e.sh.cr.Encrypt(a.Col.Table, a.Col.Column, subject, b)
+			if err != nil {
+				return nil, errCrypto
+			}
+			out[i] = ct
+		}
+	}
+	return out, nil
+}
+
+var errCrypto = mysql.NewError(mysql.ER_UNKNOWN_ERROR, "hushsql: encryption failed")
+
+type txScope struct {
+	savepoint bool
+}
+
+// begin opens a transaction, or a savepoint when the client already has
+// one open or runs with autocommit off, so its own state is kept.
+func (e *hushEngine) begin() (*txScope, error) {
+	if e.be.IsInTransaction() || !e.be.IsAutoCommit() {
+		if _, err := e.be.Execute("SAVEPOINT " + savepointName); err != nil {
+			return nil, err
+		}
+		return &txScope{savepoint: true}, nil
+	}
+	if _, err := e.be.Execute("BEGIN"); err != nil {
+		return nil, err
+	}
+	return &txScope{}, nil
+}
+
+func (e *hushEngine) commit(tx *txScope) (*mysql.Result, error) {
+	if tx.savepoint {
+		return e.be.Execute("RELEASE SAVEPOINT " + savepointName)
+	}
+	return e.be.Execute("COMMIT")
+}
+
+func (e *hushEngine) rollback(tx *txScope) {
+	if tx.savepoint {
+		if _, err := e.be.Execute("ROLLBACK TO SAVEPOINT " + savepointName); err == nil {
+			_, _ = e.be.Execute("RELEASE SAVEPOINT " + savepointName)
+		}
+		return
+	}
+	_, _ = e.be.Execute("ROLLBACK")
+}
+
+// runInsert is D28/D29.
+func (e *hushEngine) runInsert(ip *sqlx.InsertPlan, args []any) (*mysql.Result, error) {
+	subjects := make([]string, len(ip.Rows))
+	for i, row := range ip.Rows {
+		if err := e.check(row.Insert.Args, args); err != nil {
+			return nil, err
+		}
+		if row.Fill != nil {
+			if err := e.check(row.Fill.Args, args); err != nil {
+				return nil, err
+			}
+		}
+		if row.Subject != nil {
+			v, err := row.Subject.Resolve(args)
+			if err != nil {
+				return nil, err
+			}
+			s, err := sqlx.CanonicalSubject(ip.Subject, v)
+			if err != nil {
+				return nil, err
+			}
+			subjects[i] = s
+		}
+	}
+	var tx *txScope
+	if len(ip.Rows) > 1 || ip.Rows[0].Fill != nil {
+		var err error
+		if tx, err = e.begin(); err != nil {
+			return nil, err
+		}
+	}
+	res := &mysql.Result{}
+	var last *mysql.Result
+	err := func() error {
+		for i, row := range ip.Rows {
+			bargs, err := e.bind(row.Insert.Args, args, subjects[i])
+			if err != nil {
+				return err
+			}
+			r, err := e.execBinary(row.Insert.SQL, bargs)
+			if err != nil {
+				return err
+			}
+			last = r
+			res.AffectedRows += r.AffectedRows
+			res.Warnings += r.Warnings
+			if res.InsertId == 0 {
+				res.InsertId = r.InsertId
+			}
+			if row.Subject != nil || row.Fill == nil {
+				continue
+			}
+			if r.InsertId == 0 {
+				return &sqlx.Reject{Code: sqlx.CodeUnsupported, Msg: "new row id unknown"}
+			}
+			bargs, err = e.bind(row.Fill.Args, args, strconv.FormatUint(r.InsertId, 10))
+			if err != nil {
+				return err
+			}
+			fr, err := e.execBinary(row.Fill.SQL, bargs)
+			if err != nil {
+				return err
+			}
+			if fr.AffectedRows != 1 {
+				return &sqlx.Reject{Code: sqlx.CodeUnsupported, Msg: "new row could not be written"}
+			}
+			last = fr
+		}
+		return nil
+	}()
+	if err != nil {
+		if tx != nil {
+			e.rollback(tx)
+		}
+		return nil, err
+	}
+	if tx != nil {
+		if last, err = e.commit(tx); err != nil {
+			return nil, err
+		}
+	}
+	res.Status = last.Status
+	return res, nil
+}
+
+// runUpdate is D30 for an UPDATE that sets a sensitive column.
+func (e *hushEngine) runUpdate(up *sqlx.UpdatePlan, args []any) (*mysql.Result, error) {
+	if err := e.check(up.Select.Args, args); err != nil {
+		return nil, err
+	}
+	if err := e.check(up.Row.Args, args); err != nil {
+		return nil, err
+	}
+	sargs, err := e.bind(up.Select.Args, args, "")
+	if err != nil {
+		return nil, err
+	}
+	tx, err := e.begin()
+	if err != nil {
+		return nil, err
+	}
+	res := &mysql.Result{}
+	err = func() error {
+		r, err := e.execBinary(up.Select.SQL, sargs)
+		if err != nil {
+			return err
+		}
+		var subjects []string
+		seen := map[string]bool{}
+		if r.Resultset != nil {
+			for i := range r.Values {
+				if r.Values[i][0].Type == mysql.FieldValueTypeNull {
+					return &sqlx.Reject{Code: sqlx.CodeUnsupported, Msg: "row has no subject"}
+				}
+				s, err := r.GetString(i, 0)
+				if err != nil {
+					return err
+				}
+				if !seen[s] {
+					seen[s] = true
+					subjects = append(subjects, s)
+				}
+			}
+		}
+		for _, s := range subjects {
+			bargs, err := e.bind(up.Row.Args, args, s)
+			if err != nil {
+				return err
+			}
+			rr, err := e.execBinary(up.Row.SQL, bargs)
+			if err != nil {
+				return err
+			}
+			res.AffectedRows += rr.AffectedRows
+			res.Warnings += rr.Warnings
+		}
+		return nil
+	}()
+	if err != nil {
+		e.rollback(tx)
+		return nil, err
+	}
+	last, err := e.commit(tx)
+	if err != nil {
+		return nil, err
+	}
+	res.Status = last.Status
+	return res, nil
+}
+
+// mask rebuilds a result set: sensitive columns get their declared type and
+// a per-cell value from cellValue, the hidden subject column is stripped.
+func (e *hushEngine) mask(r *mysql.Result, res *sqlx.Result, binaryRows bool) (*mysql.Result, error) {
+	if len(r.Fields) != res.Hidden+1 {
+		return nil, &sqlx.Reject{Code: sqlx.CodeUnparseable, Msg: "unexpected result shape"}
+	}
+	warnings := resultWarnings(r)
+	fields := make([]*mysql.Field, res.Hidden)
+	for i := range fields {
+		if res.Cols[i] != nil {
+			fields[i] = sensitiveField(r.Fields[i], res.Cols[i])
+		} else {
+			fields[i] = r.Fields[i]
+		}
+	}
+	rows := make([]mysql.RowData, 0, len(r.RowDatas))
+	for _, rd := range r.RowDatas {
+		cells, err := splitRow(rd, r.Fields, binaryRows)
+		if err != nil {
+			return nil, err
+		}
+		subject := ""
+		if h := cells[res.Hidden]; !h.null {
+			subject = string(h.val)
+		}
+		out := cells[:res.Hidden]
+		for i, col := range res.Cols {
+			if col == nil || out[i].null {
+				continue
+			}
+			out[i] = stringCell(e.cellValue(col, subject, out[i].val))
+		}
+		rows = append(rows, joinRow(out, binaryRows))
+	}
+	return &mysql.Result{
+		Status:   r.Status,
+		Warnings: warnings,
+		Resultset: &mysql.Resultset{
+			Fields:   fields,
+			RowDatas: rows,
+		},
+	}, nil
+}
+
+// reveal decides whether a cell is shown in plaintext; M2 never reveals.
+func (e *hushEngine) reveal(col *sqlx.Sensitive, subject string) bool {
+	return false
+}
+
+// cellValue returns what the client sees for one stored sensitive cell.
+func (e *hushEngine) cellValue(col *sqlx.Sensitive, subject string, stored []byte) string {
+	if len(stored) == 0 || subject == "" {
+		return fullMask
+	}
+	pt, err := e.sh.cr.Decrypt(col.Table, col.Column, subject, stored)
+	if err != nil {
+		return fullMask
+	}
+	if e.reveal(col, subject) {
+		return string(pt)
+	}
+	return policy.Mask(col.Mask, string(pt))
+}
+
+// sensitiveField reports a sensitive column as its declared type (D35).
+func sensitiveField(f *mysql.Field, col *sqlx.Sensitive) *mysql.Field {
+	n, ok := sqlx.DeclaredLength(col.Type)
+	if !ok {
+		n = 255
+	}
+	nf := *f
+	nf.Data = nil
+	nf.Type = mysql.MYSQL_TYPE_VAR_STRING
+	nf.Charset = sensitiveCollation
+	nf.ColumnLength = uint32(n * 4)
+	nf.Flag &^= mysql.BINARY_FLAG | mysql.BLOB_FLAG
+	nf.Decimal = 0
+	nf.DefaultValue = nil
+	nf.DefaultValueLength = 0
+	return &nf
+}

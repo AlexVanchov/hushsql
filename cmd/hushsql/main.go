@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/AlexVanchov/hushsql/internal/backend"
+	"github.com/AlexVanchov/hushsql/internal/crypt"
 	"github.com/AlexVanchov/hushsql/internal/policy"
 	"github.com/AlexVanchov/hushsql/internal/wire"
 )
@@ -26,13 +27,22 @@ func main() {
 	switch cmd {
 	case "serve":
 		err = serve(args)
+	case "keygen":
+		if len(args) != 1 {
+			usage()
+		}
+		err = crypt.GenerateKeyFile(args[0])
 	default:
-		fmt.Fprintf(os.Stderr, "usage: hushsql [serve] -config <path>\n")
-		os.Exit(2)
+		usage()
 	}
 	if err != nil {
 		log.Fatal(err)
 	}
+}
+
+func usage() {
+	fmt.Fprintf(os.Stderr, "usage: hushsql [serve] -config <path> | hushsql keygen <path>\n")
+	os.Exit(2)
 }
 
 func serve(args []string) error {
@@ -49,7 +59,15 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	srv, err := wire.New(pol, backend.NewPool(bcfg), wire.PassThrough)
+	var cr *crypt.Engine
+	if len(pol.Tables) > 0 {
+		kp, err := crypt.NewFileProvider(pol.Keys.Path)
+		if err != nil {
+			return fmt.Errorf("keys: %w", err)
+		}
+		cr = crypt.NewEngine(kp)
+	}
+	srv, err := wire.New(pol, backend.NewPool(bcfg), wire.NewEngineFactory(pol, cr))
 	if err != nil {
 		return err
 	}

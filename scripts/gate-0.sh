@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 C="docker compose -f deploy/docker-compose.yml"
+$C --profile test down -v --remove-orphans >/dev/null 2>&1 || true
 scripts/gen-keys.sh
 go build ./...
 go vet ./...

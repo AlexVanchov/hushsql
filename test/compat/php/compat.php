@@ -144,3 +144,80 @@ check('dup_key_1062', function () use ($pdo) {
     }
     throw new RuntimeException('no error raised');
 });
+
+if (getenv('HUSH_SENSITIVE') === '1') {
+    $email1 = 'zq7m-drvphp@hushmark-drv.test';
+    $email2 = 'zq7m-drvphp2@hushmark-drv.test';
+    $phone1 = '+1 (555) 908-2001';
+    $phone2 = '+1 (555) 908-2002';
+
+    $idsOf = function (string $sql, array $args = []) use ($pdo): array {
+        $st = $pdo->prepare($sql);
+        $st->execute($args);
+        return array_map('intval', $st->fetchAll(PDO::FETCH_COLUMN));
+    };
+
+    check('sens_create', function () use ($pdo) {
+        $pdo->exec('DROP TABLE IF EXISTS customers');
+        $pdo->exec('CREATE TABLE customers (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100), email VARCHAR(255), phone VARCHAR(32), created_at DATETIME, balance DECIMAL(10,2), note TEXT NULL)');
+    });
+
+    check('sens_insert_prepared', function () use ($pdo, $email1, $phone1) {
+        $st = $pdo->prepare('INSERT INTO customers (id, name, email, phone, created_at, balance, note) VALUES (?, ?, ?, ?, ?, ?, ?)');
+        $st->execute([2001, 'Drv Php', $email1, $phone1, '2026-02-03 04:05:06', '7.25', null]);
+        ensure($st->rowCount() === 1, 'rowCount ' . $st->rowCount());
+        $st->execute([2002, 'Drv Php Null', null, null, '2026-02-03 04:05:07', '0.00', 'n']);
+    });
+
+    check('sens_lookup_by_email', function () use ($pdo, $idsOf, $email1, $email2) {
+        ensure($idsOf('SELECT id FROM customers WHERE email = ?', [$email1]) === [2001], 'prepared lookup');
+        $got = array_map('intval', $pdo->query("SELECT id FROM customers WHERE email = '$email1'")->fetchAll(PDO::FETCH_COLUMN));
+        ensure($got === [2001], 'text lookup');
+        ensure($idsOf('SELECT id FROM customers WHERE phone = ?', ['1-555-908-2001']) === [2001], 'phone format lookup');
+        ensure($idsOf('SELECT id FROM customers WHERE email = ?', [$email2]) === [], 'absent value found');
+    });
+
+    check('sens_mask_on_read', function () use ($pdo) {
+        $st = $pdo->prepare('SELECT * FROM customers WHERE id = ?');
+        $st->execute([2001]);
+        $r = $st->fetch();
+        ensure(array_keys($r) === ['id', 'name', 'email', 'phone', 'created_at', 'balance', 'note'], 'columns ' . json_encode(array_keys($r)));
+        ensure((int) $r['id'] === 2001 && $r['name'] === 'Drv Php', 'plain columns ' . json_encode($r));
+        ensure($r['email'] === '***@hushmark-drv.test' && $r['phone'] === '****2001', 'masks ' . json_encode($r));
+        ensure($r['created_at'] === '2026-02-03 04:05:06' && $r['balance'] === '7.25' && $r['note'] === null, 'types ' . json_encode($r));
+        $r = $pdo->query('SELECT * FROM customers WHERE id = 2001')->fetch();
+        ensure($r['email'] === '***@hushmark-drv.test' && $r['phone'] === '****2001', 'text masks ' . json_encode($r));
+        $r = $pdo->query('SELECT email, phone FROM customers WHERE id = 2002')->fetch();
+        ensure($r['email'] === null && $r['phone'] === null, 'NULLs ' . json_encode($r));
+    });
+
+    check('sens_update_and_lookup', function () use ($pdo, $idsOf, $email1, $email2, $phone2) {
+        $st = $pdo->prepare('UPDATE customers SET email = ? WHERE id = ?');
+        $st->execute([$email2, 2001]);
+        ensure($st->rowCount() === 1, 'update rowCount ' . $st->rowCount());
+        ensure($idsOf('SELECT id FROM customers WHERE email = ?', [$email1]) === [], 'old value still found');
+        ensure($idsOf('SELECT id FROM customers WHERE email = ?', [$email2]) === [2001], 'new value not found');
+        $st = $pdo->prepare('UPDATE customers SET phone = ? WHERE email = ?');
+        $st->execute([$phone2, $email2]);
+        ensure($st->rowCount() === 1, 'update by email rowCount ' . $st->rowCount());
+        ensure(scalar($pdo, 'SELECT phone FROM customers WHERE id = ?', [2001]) === '****2002', 'phone mask after update');
+    });
+
+    check('sens_reject_order_by', function () use ($pdo) {
+        try {
+            $pdo->query('SELECT id FROM customers ORDER BY email');
+        } catch (PDOException $e) {
+            ensure(($e->errorInfo[1] ?? null) === 1105 && str_contains($e->getMessage(), 'HSH001:'), 'got ' . $e->getMessage());
+            return;
+        }
+        throw new RuntimeException('ORDER BY email was accepted');
+    });
+
+    check('sens_delete_by_email', function () use ($pdo, $idsOf, $email2) {
+        $st = $pdo->prepare('DELETE FROM customers WHERE email = ?');
+        $st->execute([$email2]);
+        ensure($st->rowCount() === 1, 'delete rowCount ' . $st->rowCount());
+        ensure($idsOf('SELECT id FROM customers WHERE email = ?', [$email2]) === [], 'deleted row found');
+        ensure($idsOf('SELECT id FROM customers WHERE id >= 2000 AND id < 3000') === [2002], 'remaining rows');
+    });
+}

@@ -57,3 +57,4 @@
 - D42 Error codes: `HSH001` unsupported use of a sensitive column, `HSH002` unknown shape, `HSH003` budget (audit only), `HSH004` unparseable/unclassifiable, `HSH005` invalid subject token, `HSH006` action not permitted. All as MySQL error 1105, SQLSTATE `HY000`.
 - D43 TiDB parser pinned to commit 1869807c5fdb (2026-09-23): newer commits need Go 1.27.
 - D44 M1 limits accepted: no TLS on the client side, no COM_RESET_CONNECTION / COM_CHANGE_USER, OK-packet info string and CLIENT_FOUND_ROWS not relayed, results fully buffered.
+- D45 Gates are hermetic: gate-0 removes this project's containers and volumes first, so the raw-dump search never sees data from earlier runs.

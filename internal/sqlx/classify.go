@@ -1,0 +1,386 @@
+package sqlx
+
+import (
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	driver "github.com/pingcap/tidb/pkg/parser/test_driver"
+
+	"github.com/AlexVanchov/hushsql/internal/policy"
+)
+
+var parsers = sync.Pool{New: func() any { return parser.New() }}
+
+// Classify parses one client statement and decides how it runs (see Plan).
+// A non-nil error is a schema lookup failure, returned unchanged.
+func Classify(sql string, pol *policy.Policy, schema SchemaFunc) (plan *Plan, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			plan, err = rejectPlan(unparseable("statement could not be classified")), nil
+		}
+	}()
+	if hasVersionComment(sql) {
+		return rejectPlan(unparseable("version comments are not allowed")), nil
+	}
+	p := parsers.Get().(*parser.Parser)
+	stmts, _, perr := p.ParseSQL(sql)
+	parsers.Put(p)
+	if perr != nil {
+		return rejectPlan(unparseable("statement could not be parsed")), nil
+	}
+	if len(stmts) != 1 {
+		return rejectPlan(unparseable("exactly one statement is required")), nil
+	}
+	c := &classifier{pol: pol, schema: schema, stmt: stmts[0]}
+	plan, err = c.run()
+	if err != nil {
+		if r, ok := err.(*Reject); ok {
+			return rejectPlan(r), nil
+		}
+		return nil, err
+	}
+	return plan, nil
+}
+
+func parseOne(sql string) (ast.StmtNode, error) {
+	p := parsers.Get().(*parser.Parser)
+	defer parsers.Put(p)
+	stmts, _, err := p.ParseSQL(sql)
+	if err != nil || len(stmts) != 1 {
+		return nil, unparseable("statement could not be rewritten")
+	}
+	return stmts[0], nil
+}
+
+// plainString reports a string literal without a charset introducer.
+func plainString(v *driver.ValueExpr) bool {
+	return v.Kind() == driver.KindString && v.Type.GetFlag()&mysql.UnderScoreCharsetFlag == 0
+}
+
+func rejectPlan(r *Reject) *Plan { return &Plan{Action: ActionReject, Reject: r} }
+
+func hasVersionComment(sql string) bool {
+	for i := 0; i+2 < len(sql); i++ {
+		if sql[i] != '/' || sql[i+1] != '*' {
+			continue
+		}
+		switch c := sql[i+2]; c {
+		case '!':
+			return true
+		case 'M', 'm', 'T', 't':
+			if i+3 < len(sql) && sql[i+3] == '!' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type classifier struct {
+	pol    *policy.Policy
+	schema SchemaFunc
+	stmt   ast.StmtNode
+	f      *facts
+	b      *builder
+	plan   *Plan
+	// protected tables touched, by policy name
+	touched map[string]*policy.Table
+	// accepted column references to sensitive or blind-index columns
+	accepted map[*ast.ColumnName]bool
+	sens     map[string]bool
+}
+
+func (c *classifier) run() (*Plan, error) {
+	c.f = collect(c.stmt)
+	c.plan = &Plan{Params: len(c.f.params)}
+	c.b = newBuilder(c.f.params)
+	c.accepted = map[*ast.ColumnName]bool{}
+	c.sens = map[string]bool{}
+	c.touched = map[string]*policy.Table{}
+	if _, ok := c.stmt.(ast.DDLNode); ok {
+		c.plan.DDL = true
+		c.plan.Kind = KindDDL
+	}
+
+	switch s := c.stmt.(type) {
+	case *ast.PrepareStmt, *ast.ExecuteStmt, *ast.DeallocateStmt, *ast.CallStmt, *ast.LoadDataStmt,
+		*ast.ImportIntoStmt:
+		return nil, unparseable("statement type is not allowed")
+	case *ast.SetStmt:
+		c.plan.Kind = KindSet
+		if err := checkSet(s); err != nil {
+			return nil, err
+		}
+	case *ast.UseStmt:
+		c.plan.Kind = KindUse
+	case *ast.ProcedureInfo:
+		return nil, unparseable("statement type is not allowed")
+	}
+
+	for _, tn := range c.f.tables {
+		if t := c.pol.Table(tn.Name.L); t != nil {
+			c.touched[strings.ToLower(tn.Name.L)] = t
+		}
+	}
+	if len(c.touched) == 0 {
+		c.plan.Action = ActionPass
+		return c.plan, nil
+	}
+	for name := range c.touched {
+		c.plan.Tables = append(c.plan.Tables, name)
+	}
+	sort.Strings(c.plan.Tables)
+	c.plan.Action = ActionRewrite
+
+	var err error
+	switch s := c.stmt.(type) {
+	case *ast.SelectStmt:
+		c.plan.Kind = KindSelect
+		err = c.selectStmt(s)
+	case *ast.SetOprStmt:
+		c.plan.Kind = KindSelect
+		err = c.otherSelect()
+	case *ast.InsertStmt:
+		c.plan.Kind = KindInsert
+		err = c.insertStmt(s)
+	case *ast.UpdateStmt:
+		c.plan.Kind = KindUpdate
+		err = c.updateStmt(s)
+	case *ast.DeleteStmt:
+		c.plan.Kind = KindDelete
+		err = c.deleteStmt(s)
+	case *ast.CreateTableStmt:
+		err = c.createTable(s)
+	case *ast.DropTableStmt:
+		if s.IsView {
+			err = unsupported("statement not supported on a protected table")
+			break
+		}
+		err = c.plain()
+	case *ast.TruncateTableStmt, *ast.DropIndexStmt, *ast.LockTablesStmt:
+		err = c.plain()
+	case *ast.AlterTableStmt:
+		err = c.alterTable(s)
+	case *ast.CreateIndexStmt:
+		err = c.createIndex(s)
+	case *ast.ShowStmt:
+		err = c.plain()
+	case *ast.ExplainStmt:
+		if _, ok := s.Stmt.(*ast.ShowStmt); !ok {
+			err = unsupported("statement not supported on a protected table")
+			break
+		}
+		err = c.plain()
+	default:
+		err = unsupported("statement not supported on a protected table")
+	}
+	if err != nil {
+		return nil, err
+	}
+	for k := range c.sens {
+		c.plan.Sensitive = append(c.plan.Sensitive, k)
+	}
+	sort.Strings(c.plan.Sensitive)
+	return c.plan, nil
+}
+
+// forbidden reports whether a column name may refer to a sensitive,
+// blind-index or hidden column of a touched protected table.
+func (c *classifier) forbidden(name string) bool {
+	name = strings.ToLower(name)
+	if name == HiddenSubject || strings.HasSuffix(name, BidxSuffix) {
+		return true
+	}
+	for _, t := range c.touched {
+		if t.Column(name) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// scan rejects any reference under n to a sensitive, blind-index or hidden
+// column that was not accepted by a rule, and any hidden alias.
+func (c *classifier) scan(n ast.Node) error {
+	f := collect(n)
+	for _, cn := range f.cols {
+		if c.forbidden(cn.Name.L) && !c.accepted[cn] {
+			return unsupported("sensitive column used in an unsupported position")
+		}
+	}
+	for _, a := range f.aliases {
+		if a == HiddenSubject || strings.HasSuffix(a, BidxSuffix) {
+			return unsupported("reserved alias")
+		}
+	}
+	return nil
+}
+
+// plain re-serializes a statement that needs no rewriting (D24).
+func (c *classifier) plain() error {
+	if err := c.scan(c.stmt); err != nil {
+		return err
+	}
+	return c.single(c.stmt, nil)
+}
+
+func (c *classifier) single(n ast.Node, res *Result) error {
+	if err := c.b.replace(n); err != nil {
+		return err
+	}
+	sql, err := restore(n)
+	if err != nil {
+		return err
+	}
+	st, err := c.b.finish(sql)
+	if err != nil {
+		return err
+	}
+	st.Result = res
+	c.plan.Stmt = &st
+	return nil
+}
+
+// otherSelect is D26: a SELECT that is not simple passes only if it cannot
+// return or compare a sensitive column.
+func (c *classifier) otherSelect() error {
+	if len(c.f.wild) > 0 {
+		return unsupported("wildcard over a protected table in a complex query")
+	}
+	if c.f.natural {
+		return unsupported("natural join over a protected table")
+	}
+	for _, cn := range c.f.cols {
+		if c.forbidden(cn.Name.L) {
+			return unsupported("sensitive column in a complex query")
+		}
+	}
+	if err := c.checkSelectKinds(c.stmt); err != nil {
+		return err
+	}
+	if err := c.scan(c.stmt); err != nil {
+		return err
+	}
+	return c.single(c.stmt, nil)
+}
+
+func (c *classifier) checkSelectKinds(n ast.Node) error {
+	var bad bool
+	walkSelects(n, func(s *ast.SelectStmt) {
+		if s.Kind != ast.SelectStmtKindSelect {
+			bad = true
+		}
+	})
+	if bad {
+		return unsupported("TABLE or VALUES over a protected table")
+	}
+	return nil
+}
+
+func walkSelects(n ast.Node, fn func(*ast.SelectStmt)) {
+	n.Accept(&selectVisitor{fn: fn})
+}
+
+type selectVisitor struct{ fn func(*ast.SelectStmt) }
+
+func (v *selectVisitor) Enter(n ast.Node) (ast.Node, bool) {
+	if s, ok := n.(*ast.SelectStmt); ok {
+		v.fn(s)
+	}
+	return n, false
+}
+
+func (v *selectVisitor) Leave(n ast.Node) (ast.Node, bool) { return n, true }
+
+// singleTable returns the only table of a FROM/UPDATE/DELETE clause.
+func singleTable(refs *ast.TableRefsClause) (*ast.TableSource, *ast.TableName, bool) {
+	if refs == nil || refs.TableRefs == nil || refs.TableRefs.Right != nil {
+		return nil, nil, false
+	}
+	ts, ok := refs.TableRefs.Left.(*ast.TableSource)
+	if !ok {
+		return nil, nil, false
+	}
+	tn, ok := ts.Source.(*ast.TableName)
+	if !ok || tn.AsOf != nil || tn.TableSample != nil || len(tn.PartitionNames) > 0 {
+		return nil, nil, false
+	}
+	return ts, tn, true
+}
+
+// target is the protected table a statement works on.
+type target struct {
+	t      *policy.Table
+	key    string // policy name, lower case
+	tn     *ast.TableName
+	qual   string // alias, or table name
+	schema string
+}
+
+func (c *classifier) target(ts *ast.TableSource, tn *ast.TableName) *target {
+	key := strings.ToLower(tn.Name.L)
+	t := c.touched[key]
+	if t == nil {
+		return nil
+	}
+	q := ts.AsName.L
+	if q == "" {
+		q = tn.Name.L
+	}
+	return &target{t: t, key: key, tn: tn, qual: q, schema: tn.Schema.L}
+}
+
+// qualOK reports whether a column qualifier refers to the target.
+func (tg *target) qualOK(cn *ast.ColumnName) bool {
+	if cn.Table.L == "" {
+		return cn.Schema.L == ""
+	}
+	if cn.Table.L != tg.qual {
+		return false
+	}
+	return cn.Schema.L == "" || cn.Schema.L == tg.schema || tg.schema == ""
+}
+
+func (tg *target) sensitive(name string) *Sensitive {
+	col := tg.t.Column(name)
+	if col == nil {
+		return nil
+	}
+	return &Sensitive{
+		Table:     tg.key,
+		Column:    strings.ToLower(col.Name),
+		Normalize: col.Normalize,
+		Mask:      col.Mask,
+		Type:      col.Type,
+	}
+}
+
+func (c *classifier) touch(s *Sensitive) {
+	c.sens[s.Table+"."+s.Column] = true
+}
+
+// sensitiveValue accepts a plain string literal or a client marker as the
+// value of a sensitive column; nullOK also accepts NULL.
+func (c *classifier) sensitiveValue(e ast.ExprNode, nullOK bool) (Value, bool) {
+	switch v := e.(type) {
+	case *driver.ParamMarkerExpr:
+		return c.b.paramValue(v), true
+	case *driver.ValueExpr:
+		switch v.Kind() {
+		case driver.KindString:
+			if !plainString(v) {
+				return Value{}, false
+			}
+			return Value{Param: -1, Lit: v.GetString()}, true
+		case driver.KindNull:
+			if nullOK {
+				return Value{Param: -1}, true
+			}
+		}
+	}
+	return Value{}, false
+}

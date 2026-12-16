@@ -18,6 +18,7 @@ import (
 
 	"github.com/AlexVanchov/hushsql/internal/backend"
 	"github.com/AlexVanchov/hushsql/internal/policy"
+	"github.com/AlexVanchov/hushsql/internal/sqlx"
 )
 
 const ServerVersion = "8.4.0-hushsql"
@@ -203,6 +204,9 @@ var collationName = regexp.MustCompile(`^[a-z0-9_]+$`)
 
 func (s *session) setCollation(id uint16) error {
 	col, err := charset.GetCollationByID(int(id))
+	if len(s.srv.pol.Tables) > 0 && (err != nil || !sqlx.AllowedCharset(col.CharsetName)) {
+		return mysql.NewError(mysql.ER_UNKNOWN_ERROR, "HSH004: character set not allowed")
+	}
 	if err != nil || !collationName.MatchString(col.Name) || !collationName.MatchString(col.CharsetName) {
 		return nil
 	}
@@ -296,6 +300,9 @@ func (s *session) UseDB(db string) error {
 	s.begin()
 	r, err := s.be.UseDBWithResult(db)
 	_, err = s.result(r, err)
+	if d, ok := s.eng.(interface{ DBChanged() }); ok && err == nil {
+		d.DBChanged()
+	}
 	return err
 }
 

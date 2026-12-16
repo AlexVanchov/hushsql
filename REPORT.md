@@ -52,7 +52,7 @@ Every gate passed on its first official run. Gates are cumulative (`make gate-4`
 
 ## Decisions
 
-All design decisions are in `DECISIONS.md` (D01–D51), one line each. The ones that shape the system most:
+All design decisions are in `DECISIONS.md` (D01–D58), one line each. The ones that shape the system most:
 
 - Libraries: `go-mysql-org/go-mysql` v1.17.0 for both the server and the backend client, the TiDB parser, Go stdlib plus `golang.org/x/crypto` for cryptography, a hand-parsed JWT with `crypto/ed25519`.
 - One dedicated backend connection per client session, which covers transaction pinning and session state.
@@ -65,7 +65,9 @@ All design decisions are in `DECISIONS.md` (D01–D51), one line each. The ones 
 ## How the run went
 
 - Roles followed SPEC §4: `lead` on Fable (decisions, briefs, review of crypt, subject, policy and rewrite code), `core` on Opus, `build` on Sonnet, `runner` on Haiku for the gate-1 run. Later gate runs were started by the lead directly, with only the summary lines read.
-- No gate needed a second attempt and no task was escalated.
+- No official gate run failed and no task was escalated. Two failures happened inside agents' own runs before the official ones: the Laravel suite failed once in M1 on a test-harness error, and an M2 agent's gate-2 run failed its byte search on plaintext left in InnoDB files by a run made before encryption existed, which is why gates now start from an empty volume (D45).
+- The `.claude/agents/*.md` role files were written, but this session could not load them; the work ran as general-purpose subagents with the model set per role.
+- Logging: the server's own output was checked by reading every log call (D58), not by a byte search of container logs. A panic value is logged with its stack trace and is the one place where unexpected data could appear.
 - Deviation from "lead writes no code": the lead made two one-line edits to gate scripts (clean volumes at gate start, rebuild of the enforce image).
 
 ## Next steps

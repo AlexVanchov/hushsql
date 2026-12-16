@@ -64,3 +64,12 @@
 - D49 M3 behaviour: over budget writes an `HSH003` audit line in addition to the statement's `masked`/`revealed` line; a budget-0 role reading its own row also logs `HSH003`; in enforce mode an unknown shape is rejected `HSH002` before any `HSH001`/`HSH004` verdict.
 - D50 With no protected tables in the policy the server is a plain pass-through: no shapes, no audit.
 - D51 M4 behaviour: one SEND_MAIL statement may send at most 100 messages (rows × action columns), more → `HSH001` before anything is sent; an unaliased action column is named `SEND_MAIL`; unknown template or non-object JSON → `HSH001`; the approval hook (`policy.Approver`, default `NoApproval`) runs once per SEND_MAIL statement after the role check.
+
+## Final review (see REVIEW-NOTES.md)
+- D52 Optional token claim `tbl`: when present the token reveals only in that protected table (compared case-insensitively with the policy table name); empty or non-string `tbl` makes the token invalid (`HSH005`); absent = every table. Extends D37.
+- D53 Text-protocol blind-index lookups use backend session variables `@__hush_p<n>` for one statement and reset them to NULL. Any client statement naming a user variable that starts with `__hush` (any case, trailing spaces ignored) or is not ASCII is rejected `HSH004`.
+- D54 Statements naming `performance_schema` tables `user_variables_by_thread`, `events_statements_current`, `events_statements_history`, `events_statements_history_long` or `data_locks` are rejected `HSH004`.
+- D55 A backend error on a statement touching a protected table keeps its code and SQLSTATE; its message becomes `hushsql: statement on a protected table failed`, and the backend diagnostics area is cleared.
+- D56 An explicit subject value must fit the subject column: integer range (signed/unsigned) or `varchar(n)`/`char(n)` length; else `HSH001`.
+- D57 `deploy/` policies protect a second table `review_accounts` used only by `test/security/review`.
+- D58 Server logs hold start-up lines, shape-registry and audit I/O errors, and a panic value with stack trace; never statement text, values, keys or tokens.

@@ -1,6 +1,11 @@
 # HushSQL
 
+[![CI](https://github.com/AlexVanchov/hushsql/actions/workflows/ci.yml/badge.svg)](https://github.com/AlexVanchov/hushsql/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 **Experimental. Unaudited. Not for production use.**
+
+Overview page: https://alexvanchov.github.io/hushsql/
 
 HushSQL is a MySQL-protocol proxy written in Go. It sits in front of a real
 MySQL 8 and keeps the columns you mark sensitive protected:
@@ -59,6 +64,21 @@ All are MySQL error 1105 with message prefix `HSHnnn:`.
 - Masks reveal part of the value (email domain, last four digits).
 - Response timing and result sizes are not hidden.
 
+## Known gaps
+
+The most important one: clients act with the proxy's backend MySQL account, which is root in `deploy/`. A client can turn on MySQL's general log and read other sessions' ciphertexts and blind indexes there (no plaintext). A deployment needs a least-privilege backend account. There is also no TLS, key rotation, token revocation or resource quota yet. The full list is in `REPORT.md`.
+
+## How this was built
+
+The code was written in one autonomous AI agent run against `SPEC.md`, with the role definitions in `.claude/agents/`. It has had no independent human security review.
+
 ## More
 
-`SPEC.md` (design and gates), `DECISIONS.md` (choices and known gaps), `REPORT.md` (final results, written at the end of the run).
+- `SPEC.md`: design and gates
+- `DECISIONS.md`: design choices, one line each
+- `REPORT.md`: test results, known gaps and leaks by design
+- `REVIEW-NOTES.md`: findings of the final security review
+
+## License
+
+Apache License 2.0, see `LICENSE`.

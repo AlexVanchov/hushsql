@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HushSQL: a MySQL proxy that keeps sensitive columns encrypted and masked</title>
+<meta name="description" content="HushSQL is an experimental MySQL-protocol proxy in Go. Sensitive columns are encrypted before they reach MySQL, reads are masked unless the row's owner is present, and actions such as SEND_MAIL use a value without returning it.">
+<meta property="og:title" content="HushSQL">
+<meta property="og:description" content="Experimental MySQL-protocol proxy that keeps sensitive columns encrypted and masked. Unaudited, not for production.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://alexvanchov.github.io/hushsql/">
+<link rel="canonical" href="https://alexvanchov.github.io/hushsql/">
+<style>
+  :root {
+    --bg: #fbfaf7; --panel: #ffffff; --ink: #1c1b19; --muted: #625f58;
+    --line: #e2ded5; --accent: #0f6e5c; --accent-ink: #ffffff;
+    --warn-bg: #fff4d6; --warn-line: #d9a514; --warn-ink: #4a3800;
+    --code-bg: #171a1c; --code-ink: #e7e4dc; --code-dim: #8f958f; --code-hi: #7fd6bf; --code-mask: #f0b866;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #131516; --panel: #1b1e20; --ink: #ece9e2; --muted: #a39f96;
+      --line: #2d3134; --accent: #5ec9b0; --accent-ink: #0c1413;
+      --warn-bg: #33290c; --warn-line: #a47c10; --warn-ink: #f6e3a8;
+      --code-bg: #0d0f10;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 17px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 880px; margin: 0 auto; padding: 0 22px; }
+  a { color: var(--accent); }
+  code, pre { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  code { font-size: .9em; background: color-mix(in srgb, var(--line) 55%, transparent); padding: .1em .35em; border-radius: 4px; }
+  header { padding: 56px 0 30px; }
+  .name { font-size: 15px; font-weight: 650; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); margin: 0 0 14px; }
+  h1 { font-size: clamp(30px, 5.2vw, 46px); line-height: 1.12; letter-spacing: -.02em; margin: 0 0 18px; text-wrap: balance; }
+  .lede { font-size: 19px; color: var(--muted); max-width: 46em; margin: 0 0 26px; }
+  .cta { display: flex; flex-wrap: wrap; gap: 12px; }
+  .btn { display: inline-block; padding: 10px 18px; border-radius: 8px; font-weight: 600; text-decoration: none; border: 1px solid var(--line); color: var(--ink); background: var(--panel); }
+  .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  .warn {
+    background: var(--warn-bg); color: var(--warn-ink); border: 1px solid var(--warn-line);
+    border-radius: 10px; padding: 14px 18px; margin: 30px 0 0;
+  }
+  .warn strong { display: block; }
+  section { padding: 34px 0; border-top: 1px solid var(--line); }
+  header + section { margin-top: 34px; }
+  h2 { font-size: 25px; letter-spacing: -.01em; margin: 0 0 16px; }
+  h3 { font-size: 17px; margin: 0 0 6px; }
+  p { margin: 0 0 14px; }
+  .three { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
+  .card p { margin: 0; color: var(--muted); font-size: 16px; }
+  .num { font: 600 13px/1 ui-monospace, Menlo, Consolas, monospace; color: var(--accent); display: block; margin-bottom: 10px; }
+  .flow { display: flex; flex-wrap: wrap; align-items: stretch; gap: 10px; margin: 4px 0 18px; }
+  .node { flex: 1 1 170px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; font-size: 15px; }
+  .node b { display: block; font-size: 16px; }
+  .node span { color: var(--muted); }
+  .node.mid { border-color: var(--accent); }
+  .arrow { align-self: center; color: var(--muted); font-size: 20px; }
+  pre {
+    background: var(--code-bg); color: var(--code-ink); border-radius: 10px; padding: 16px 18px;
+    overflow-x: auto; font-size: 14px; line-height: 1.55; margin: 0 0 16px;
+  }
+  pre .c { color: var(--code-dim); }
+  pre .m { color: var(--code-mask); }
+  pre .r { color: var(--code-hi); }
+  .cap { font-size: 14px; color: var(--muted); margin: -8px 0 16px; }
+  .tablewrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 16px; }
+  th, td { text-align: left; padding: 9px 12px 9px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 600; }
+  td.n { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  ul { margin: 0 0 14px; padding-left: 20px; }
+  li { margin-bottom: 7px; }
+  footer { border-top: 1px solid var(--line); padding: 26px 0 50px; color: var(--muted); font-size: 15px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <p class="name">HushSQL</p>
+  <h1>A MySQL proxy that keeps sensitive columns encrypted and masked</h1>
+  <p class="lede">HushSQL speaks the MySQL wire protocol and sits between your application and a real MySQL 8. The columns you mark sensitive are encrypted before they reach the database, and a read returns a mask unless the person the row belongs to is present in the session.</p>
+  <div class="cta">
+    <a class="btn primary" href="https://github.com/AlexVanchov/hushsql">View on GitHub</a>
+    <a class="btn" href="https://github.com/AlexVanchov/hushsql#quick-start">Quick start</a>
+    <a class="btn" href="https://github.com/AlexVanchov/hushsql/blob/main/REPORT.md">Test report and known gaps</a>
+  </div>
+  <div class="warn" role="note">
+    <strong>Experimental. Unaudited. Not for production use.</strong>
+    This is a research prototype. It has had no independent security review. Do not put real personal data behind it.
+  </div>
+</header>
+
+<section>
+  <h2>What it enforces</h2>
+  <div class="three">
+    <div class="card">
+      <span class="num">01</span>
+      <h3>Encrypted at rest</h3>
+      <p>Sensitive values are encrypted in the proxy with XChaCha20-Poly1305. MySQL stores only ciphertext and never sees a key.</p>
+    </div>
+    <div class="card">
+      <span class="num">02</span>
+      <h3>No bulk plaintext</h3>
+      <p>A row decrypts only for its own subject, proven by a signed session token. Every other row comes back masked.</p>
+    </div>
+    <div class="card">
+      <span class="num">03</span>
+      <h3>Use without seeing</h3>
+      <p>An action such as <code>SEND_MAIL</code> lets a role email a customer without the address ever being returned to it.</p>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>How it works</h2>
+  <div class="flow" aria-label="Application connects to HushSQL, which connects to MySQL">
+    <div class="node"><b>Your app</b><span>Any MySQL driver: Go, PHP PDO, Node, Laravel</span></div>
+    <div class="arrow" aria-hidden="true">&rarr;</div>
+    <div class="node mid"><b>HushSQL</b><span>Parses each statement, encrypts on write, masks or reveals on read</span></div>
+    <div class="arrow" aria-hidden="true">&rarr;</div>
+    <div class="node"><b>MySQL 8</b><span>Stores ciphertext and a blind index</span></div>
+  </div>
+  <ul>
+    <li><strong>Per-row keys.</strong> A master key is expanded with HKDF-SHA256 into a key for each table, column and subject. The ciphertext is bound to all three, so a token for one person cannot decrypt another person's row, whatever the query looks like.</li>
+    <li><strong>Exact-match lookups still work.</strong> A truncated HMAC of the normalized value is stored next to the ciphertext, so <code>WHERE email = ?</code> is answered without decrypting anything.</li>
+    <li><strong>Fail closed.</strong> If the proxy cannot prove that a statement is safe for a sensitive column, it rejects the statement. Statements on other tables pass through unchanged.</li>
+    <li><strong>Budgets, shapes and audit.</strong> Each role has a plaintext budget per minute. Query shapes can be learned and then enforced, which blocks injected SQL. Every statement on a protected table goes to a hash-chained audit log.</li>
+    <li><strong>Standard cryptography only.</strong> Go's standard library and <code>golang.org/x/crypto</code>. No custom primitives.</li>
+  </ul>
+</section>
+
+<section>
+  <h2>What a client sees</h2>
+  <p>Mark the columns in a policy file:</p>
+<pre>tables:
+  customers:
+    subject: id
+    sensitive:
+      email: {normalize: email,  mask: email}
+      phone: {normalize: digits, mask: last4}
+roles:
+  app:    {plaintext_budget: 200/min}
+  mailer: {actions: [SEND_MAIL], plaintext_budget: 0}</pre>
+  <p>Then use MySQL as usual:</p>
+<pre><span class="c">-- no token: every sensitive value is masked</span>
+SELECT id, name, email, phone FROM customers;
+  1  Ada    <span class="m">***@example.com</span>  <span class="m">****0142</span>
+  2  Grace  <span class="m">***@example.org</span>  <span class="m">****0177</span>
+
+<span class="c">-- customer 1 is present: only their own row is revealed</span>
+SET @subject_token = '&lt;signed token for subject 1&gt;';
+SELECT id, name, email, phone FROM customers;
+  1  Ada    <span class="r">ada@example.com</span>  <span class="r">15550142</span>
+  2  Grace  <span class="m">***@example.org</span>  <span class="m">****0177</span>
+
+<span class="c">-- the mailer role sends mail but never receives the address</span>
+SELECT SEND_MAIL(email, 'welcome', '{"name":"Ada"}') FROM customers WHERE id = 1;</pre>
+  <p class="cap">Illustrative output. The values are made up; the behaviour is what the test suites check.</p>
+</section>
+
+<section>
+  <h2>What has been tested</h2>
+  <p>The repository ships its test gates. <code>make gate-4</code> builds everything, starts MySQL 8.4 and the proxy in Docker from an empty volume, and runs all of the following:</p>
+  <div class="tablewrap">
+  <table>
+    <thead><tr><th>Area</th><th>Checks</th><th>What they cover</th></tr></thead>
+    <tbody>
+      <tr><td>Driver compatibility</td><td class="n">37</td><td>Go, PHP PDO with real prepared statements, Node <code>mysql2</code>, and a fresh Laravel app's migrations and default tests</td></tr>
+      <tr><td>Sensitive columns</td><td class="n">99</td><td>Encrypt on write, masked reads, blind-index lookups, rejected unsafe statements, and a byte search of the MySQL dump and data directory that finds no test plaintext</td></tr>
+      <tr><td>Tokens, budgets, shapes, audit</td><td class="n">46</td><td>Only the token's own row is revealed; expired and forged tokens reveal nothing; enforce mode blocks injection; an edited audit line fails verification</td></tr>
+      <tr><td>Actions</td><td class="n">21</td><td><code>SEND_MAIL</code> reaches the right recipient while the sending role's direct reads stay masked</td></tr>
+      <tr><td>Bypass probes</td><td class="n">411</td><td>Black-box attempts to get plaintext, blind indexes or tokens out through the proxy</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="cap">These tests were written alongside the code. Passing them is not a security audit.</p>
+</section>
+
+<section>
+  <h2>Limits you should know first</h2>
+  <ul>
+    <li><strong>Backend account privileges.</strong> Clients act with the proxy's backend MySQL account, which is root in the bundled test setup. A client can turn on MySQL's general log and read other sessions' ciphertexts and blind indexes there. No plaintext is reachable that way, but a deployment would need a least-privilege backend account. This is the most important open gap.</li>
+    <li><strong>The blind index leaks equality.</strong> Anyone who can read the backing table sees which rows share a value and how often. Any proxy role can test whether a guessed value exists.</li>
+    <li><strong>Masks show part of the value</strong>, such as the email domain or the last four digits. Timing and result sizes are not hidden.</li>
+    <li><strong>Not built yet:</strong> TLS, key rotation, token revocation, resource quotas and a keyed audit chain.</li>
+    <li><strong>Limited SQL on protected tables.</strong> JOINs or subqueries that touch a sensitive column, <code>INSERT … SELECT</code>, <code>ON DUPLICATE KEY UPDATE</code> and <code>REPLACE</code> are rejected.</li>
+  </ul>
+  <p>The full list is in <a href="https://github.com/AlexVanchov/hushsql/blob/main/REPORT.md">REPORT.md</a>, and the review findings are in <a href="https://github.com/AlexVanchov/hushsql/blob/main/REVIEW-NOTES.md">REVIEW-NOTES.md</a>.</p>
+</section>
+
+<section>
+  <h2>Try it</h2>
+  <p>You need Docker with Compose, openssl and Go 1.26. Nothing is published on host ports.</p>
+<pre>git clone https://github.com/AlexVanchov/hushsql
+cd hushsql
+make gate-4     <span class="c"># build, start the stack, run every gate</span>
+make up         <span class="c"># or only start MySQL and the proxy</span>
+make down       <span class="c"># remove containers and volumes</span></pre>
+  <p>The code was written in one autonomous AI agent run against a written spec, which is in the repository as <a href="https://github.com/AlexVanchov/hushsql/blob/main/SPEC.md">SPEC.md</a> together with the <a href="https://github.com/AlexVanchov/hushsql/blob/main/DECISIONS.md">design decisions</a>.</p>
+</section>
+
+<footer>
+  HushSQL is released under the <a href="https://github.com/AlexVanchov/hushsql/blob/main/LICENSE">Apache License 2.0</a>. Source: <a href="https://github.com/AlexVanchov/hushsql">github.com/AlexVanchov/hushsql</a>.
+</footer>
+
+</div>
+</body>
+</html>

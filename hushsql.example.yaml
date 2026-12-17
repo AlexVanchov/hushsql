@@ -1,13 +1,26 @@
 # Example policy. Replace every CHANGE_ME; keep this file and the key files out of version control.
 listen: ":3306"
-backend: {dsn: "root:CHANGE_ME@tcp(127.0.0.1:3306)/"}
+# TLS for clients. With require: true (the default once a certificate is set) a client that stays in
+# plaintext is refused before it can send a password. SIGHUP re-reads the certificate and key.
+tls:
+  cert: ./tls-cert.pem
+  key: ./tls-key.pem                                           # readable by the server's user only
+  min_version: "1.2"                                           # "1.2" (default) | "1.3"
+  require: true
+  # client_ca: ./clients-ca.pem                                # also ask every client for a certificate from this CA
+# The backend account needs schema-level privileges on the application schemas only (see deploy/mysql-init/);
+# the server refuses to start with a more privileged one, or when TLS to the backend cannot be established.
+backend:
+  dsn: "hushproxy:CHANGE_ME@tcp(127.0.0.1:3306)/"
+  tls: {ca: ./backend-ca.pem, mode: verify}                    # disabled | required (encrypt only) | verify; server_name: defaults to the dsn host
 keys: {provider: file, path: ./master.key}                     # 32 random bytes, hex
 subject_tokens: {alg: EdDSA, public_key: ./auth.pub}           # verifies session tokens
+# Only a verifier is stored: run "hushsql passwd" (reads the password from standard input) and paste its output.
 users:
-  app: {password: CHANGE_ME, role: app}
-  mailer: {password: CHANGE_ME, role: mailer}
-  plain: {password: CHANGE_ME, role: plain}
-  low: {password: CHANGE_ME, role: low}
+  app: {password_hash: "CHANGE_ME", role: app}
+  mailer: {password_hash: "CHANGE_ME", role: mailer}
+  plain: {password_hash: "CHANGE_ME", role: plain}
+  low: {password_hash: "CHANGE_ME", role: low}
 tables:
   customers:
     subject: id                                                # column identifying the person
@@ -26,3 +39,52 @@ smtp:
   from: noreply@example.test
   templates:
     welcome: {subject: "Welcome", body: "Hello {{name}}"}
+log: {format: json, level: info}                               # format: text (default) | json; level: debug | info | warn | error
+metrics: {listen: "127.0.0.1:9104"}                            # /metrics, /healthz, /readyz; off when not set. Keep it off public interfaces.
+shutdown: {grace: 10s}                                         # on SIGTERM: time for running statements to finish
+
+# Failed logins (defaults shown): after max_failures from one address within failure_window, that address is refused for lockout.
+# auth: {max_failures: 10, failure_window: 1m, lockout: 1m}
+
+# Resource limits (defaults shown; all are on without this section). 0 or absent: the default; a negative count or size: no limit.
+# limits:
+#   max_connections: 200                # client connections in total
+#   max_user_connections: 100           # per user
+#   handshake_timeout: 10s              # greeting to completed login
+#   idle_timeout: 1h                    # session without a command
+#   client_write_timeout: 1m            # a client that stops reading its result
+#   max_packet_bytes: 16777216          # refused from the packet header, before the body is read; the connection ends
+#   max_query_bytes: 4194304            # statement text; checked after the packet is read
+#   max_prepared_statements: 1024       # open at once in one session
+#   max_parameters: 4096                # placeholders in a statement on a protected table
+#   max_in_list: 1000                   # values compared with sensitive columns in one statement (times the keys of a key ring)
+#   max_result_rows: 100000             # rows of a result from a protected table; checked after the backend result is read
+#   max_result_bytes: 67108864          # bytes read from the backend for one statement, any table; ends the session
+#   max_mail_json_bytes: 65536          # the variables argument of SEND_MAIL
+#   max_shapes: 10000                   # learn mode stops recording new statement shapes here
+#   statement_timeout: 5m               # sets max_execution_time on the backend; the server also ends the session 5s later
+#   backend_connect_timeout: 10s
+#   backend_write_timeout: 30s
+
+# Escape hatches for tests; each one is logged at start-up. Without them the server refuses to start when
+# clients may stay in plaintext, the backend connection is not encrypted, or a user has a plaintext "password:".
+# insecure: {allow_plaintext_clients: true, allow_plaintext_backend: true, allow_plaintext_passwords: true}
+
+# Master-key rotation (DECISIONS.md D88-D99): a key ring instead of keys.path, which is key id 1.
+# keys: {provider: file, ring: {1: ./master.key, 2: ./master-2.key}, current: 2}
+# Then: hushsql rotate -config <this file>, and remove a key once "rotate -status" shows no value under it.
+
+# Optional hardening (defaults shown or noted; see DECISIONS.md D59-D74):
+# subject_tokens:
+#   public_keys: [./auth-next.pub]      # extra keys for issuer key rotation; turns on kid selection
+#   require_tbl: true                   # default false
+#   audience: hushsql                   # default: aud not checked
+#   issuer: https://auth.example.test   # default: iss not checked
+#   max_lifetime: 15m                   # default: no limit; needs iat
+#   revoked_file: ./revoked.txt         # one jti per line, or sub:<id>; needs jti
+# roles:
+#   app: {plaintext_budget: 200/min, budget_scope: session}   # role (default) | user | session
+# audit:
+#   key: ./audit.key                    # hushsql keygen ./audit.key; not the master key
+#   sync: always                        # none (default) | interval | always
+#   on_failure: reject                  # report (default) | reject

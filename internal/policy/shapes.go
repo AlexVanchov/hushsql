@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,6 +19,25 @@ type ShapeRegistry struct {
 	mode   string
 	path   string
 	shapes map[string]map[string]bool
+	max    int // entries over all roles; 0: no limit
+	full   bool
+	onFull func()
+}
+
+// SetMax caps the registry: once it holds max shapes, learn mode records no
+// more (statements still run) and onFull is called for each one left out.
+func (r *ShapeRegistry) SetMax(max int, onFull func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.max, r.onFull = max, onFull
+}
+
+func (r *ShapeRegistry) count() int {
+	n := 0
+	for _, m := range r.shapes {
+		n += len(m)
+	}
+	return n
 }
 
 // OpenShapes loads path (a missing file is an empty registry; an empty path
@@ -54,6 +74,16 @@ func (r *ShapeRegistry) Learn(role, fp string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.shapes[role][fp] {
+		return nil
+	}
+	if r.max > 0 && r.count() >= r.max {
+		if !r.full {
+			r.full = true
+			slog.Warn("shape registry is full, new statement shapes are no longer learned", "max", r.max)
+		}
+		if r.onFull != nil {
+			r.onFull()
+		}
 		return nil
 	}
 	r.add(role, fp)

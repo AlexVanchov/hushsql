@@ -11,7 +11,10 @@ type RemoteProvider struct {
 	endpoint string
 }
 
-var _ KeyProvider = (*RemoteProvider)(nil)
+var (
+	_ KeyProvider = (*RemoteProvider)(nil)
+	_ KeyLister   = (*RemoteProvider)(nil)
+)
 
 // NewRemoteProvider returns a stub provider for endpoint.
 func NewRemoteProvider(endpoint string) (*RemoteProvider, error) {
@@ -24,3 +27,6 @@ func NewRemoteProvider(endpoint string) (*RemoteProvider, error) {
 func (p *RemoteProvider) Current() (uint32, []byte, error) { return 0, nil, ErrNotImplemented }
 
 func (p *RemoteProvider) Key(uint32) ([]byte, error) { return nil, ErrNotImplemented }
+
+// IDs is empty: the stub holds no keys, so nothing can be looked up.
+func (p *RemoteProvider) IDs() []uint32 { return nil }

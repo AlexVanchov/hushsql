@@ -1,6 +1,8 @@
 'use strict';
 const mysql = require('mysql2/promise');
 const crypto = require('crypto');
+const fs = require('fs');
+const dns = require('dns').promises;
 
 const env = (k, d) => process.env[k] || d;
 
@@ -18,18 +20,45 @@ function ensure(ok, msg) {
   if (!ok) throw new Error(msg);
 }
 
+// TLS with the server certificate verified against the test CA (chain and host name).
+const caPath = env('HUSH_TLS_CA', '');
+const tls = (path) => ({ ca: fs.readFileSync(path), rejectUnauthorized: true, verifyIdentity: true, minVersion: 'TLSv1.2' });
+const connect = (extra) => mysql.createConnection(Object.assign({
+  host: env('HUSH_HOST', 'hushsql'),
+  port: Number(env('HUSH_PORT', '3306')),
+  user: env('HUSH_USER', 'app'),
+  password: env('HUSH_PASSWORD', 'app-test-password'),
+  database: env('HUSH_DB', 'hushtest'),
+  charset: 'utf8mb4',
+}, extra));
+
+async function refused(what, extra) {
+  let c;
+  try {
+    c = await connect(extra);
+  } catch (e) {
+    return;
+  }
+  await c.end();
+  throw new Error(what + ' was accepted');
+}
+
 (async () => {
   let conn;
   await check('connect', async () => {
-    conn = await mysql.createConnection({
-      host: env('HUSH_HOST', 'hushsql'),
-      port: Number(env('HUSH_PORT', '3306')),
-      user: env('HUSH_USER', 'app'),
-      password: env('HUSH_PASSWORD', 'app-pass'),
-      database: env('HUSH_DB', 'hushtest'),
-      charset: 'utf8mb4',
-    });
+    conn = await connect(caPath ? { ssl: tls(caPath) } : {});
   });
+
+  if (caPath) {
+    await check('tls_plaintext_refused', () => refused('a connection without TLS', {}));
+    await check('tls_wrong_ca_refused', () => refused('a certificate from another CA',
+      { ssl: tls(env('HUSH_TLS_WRONG_CA', '/run/secrets/wrong-ca.pem')) }));
+    await check('tls_wrong_host_name_refused', async () => {
+      // The certificate names the host, not its address.
+      const { address } = await dns.lookup(env('HUSH_HOST', 'hushsql'));
+      await refused('a certificate for another name', { host: address, ssl: tls(caPath) });
+    });
+  }
 
   await check('create', async () => {
     await conn.query('DROP TABLE IF EXISTS cn_items');

@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/go-sql-driver/mysql"
+
+	"github.com/AlexVanchov/hushsql/internal/testkit"
 )
 
 type mysqlError = mysql.MySQLError
@@ -37,12 +40,35 @@ func count(q string, args ...any) (int, error) {
 
 func main() {
 	dsn := fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?interpolateParams=false&maxAllowedPacket=0",
-		env("HUSH_USER", "app"), env("HUSH_PASSWORD", "app-pass"),
-		env("HUSH_HOST", "hushsql"), env("HUSH_PORT", "3306"), env("HUSH_DB", "hushtest"))
+		env("HUSH_USER", "app"), env("HUSH_PASSWORD", "app-test-password"),
+		env("HUSH_HOST", "hushsql"), env("HUSH_PORT", "3306"), env("HUSH_DB", "hushtest")) + testkit.DSNParam()
 	var err error
 	db, err = sql.Open("mysql", dsn)
 	must("connect", err)
 	must("ping", db.Ping())
+	if os.Getenv("HUSH_TLS_CA") != "" {
+		refused := func(dsn string) error {
+			d, err := sql.Open("mysql", dsn)
+			if err != nil {
+				return err
+			}
+			defer d.Close()
+			if d.Ping() == nil {
+				return fmt.Errorf("connected")
+			}
+			return nil
+		}
+		plain := strings.Replace(dsn, testkit.DSNParam(), "", 1)
+		must("tls_plaintext_refused", refused(plain))
+		wrong, err := testkit.CAConfig(env("HUSH_TLS_WRONG_CA", "/run/secrets/wrong-ca.pem"), env("HUSH_HOST", "hushsql"))
+		must("tls_wrong_ca_setup", err)
+		must("tls_wrong_ca_register", mysql.RegisterTLSConfig("hushsql-wrong-ca", wrong))
+		must("tls_wrong_ca_refused", refused(plain+"&tls=hushsql-wrong-ca"))
+		named := testkit.ClientTLS()
+		named.ServerName = "not-the-server.test"
+		must("tls_wrong_name_register", mysql.RegisterTLSConfig("hushsql-wrong-name", named))
+		must("tls_wrong_host_name_refused", refused(plain+"&tls=hushsql-wrong-name"))
+	}
 
 	_, err = db.Exec("DROP TABLE IF EXISTS cg_items")
 	must("drop", err)

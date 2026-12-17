@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -19,6 +19,7 @@ import (
 
 	"github.com/AlexVanchov/hushsql/internal/audit"
 	"github.com/AlexVanchov/hushsql/internal/crypt"
+	"github.com/AlexVanchov/hushsql/internal/metrics"
 	"github.com/AlexVanchov/hushsql/internal/policy"
 	"github.com/AlexVanchov/hushsql/internal/sqlx"
 	"github.com/AlexVanchov/hushsql/internal/subject"
@@ -52,6 +53,10 @@ type Options struct {
 	Now      func() time.Time
 	Mailer   Mailer          // nil: every SEND_MAIL row fails
 	Approver policy.Approver // nil: policy.NoApproval
+
+	// AuditAttempt writes an "attempt" entry before a statement on a
+	// protected table runs; if that fails the statement is not executed.
+	AuditAttempt bool
 }
 
 // shared is the state common to all sessions of a server.
@@ -59,6 +64,7 @@ type shared struct {
 	pol *policy.Policy
 	cr  *crypt.Engine
 	opt Options
+	lim policy.Limits
 	gen atomic.Uint64 // bumped by every DDL statement (D22)
 }
 
@@ -74,7 +80,7 @@ func NewEngineFactory(pol *policy.Policy, cr *crypt.Engine, opt Options) EngineF
 	if opt.Approver == nil {
 		opt.Approver = policy.NoApproval{}
 	}
-	sh := &shared{pol: pol, cr: cr, opt: opt}
+	sh := &shared{pol: pol, cr: cr, opt: opt, lim: pol.Limits.WithDefaults()}
 	return func(s *Session) (Engine, error) {
 		if cr == nil {
 			return nil, mysql.NewError(mysql.ER_UNKNOWN_ERROR, "hushsql: no key provider")
@@ -150,13 +156,16 @@ func (e *hushEngine) classify(sql string) (*sqlx.Plan, error) {
 			}
 		} else if plan.Action != sqlx.ActionReject {
 			if err := reg.Learn(e.role, plan.Shape); err != nil {
-				log.Printf("hushsql: shape registry: %v", err)
+				slog.Error("shape registry not written", "error", err.Error())
 				return nil, errShapes
 			}
 		}
 	}
 	if plan.Action == sqlx.ActionReject {
 		return plan, e.reject(plan, plan.Reject)
+	}
+	if r := e.limited(plan); r != nil {
+		return plan, e.reject(plan, r)
 	}
 	return plan, nil
 }
@@ -196,7 +205,8 @@ func (e *hushEngine) auditCols(plan *sqlx.Plan, outcome string, cols []string) e
 		ent.Subject = e.claims.Sub
 	}
 	if err := l.Append(ent); err != nil {
-		log.Printf("hushsql: %v", err)
+		metrics.AuditFailures.Inc()
+		slog.Error("audit entry not written", "error", err.Error())
 		return errAudit
 	}
 	return nil
@@ -209,7 +219,7 @@ func (e *hushEngine) finish(plan *sqlx.Plan, r *mysql.Result, err error) (*mysql
 		if errors.As(err, &rj) {
 			return nil, e.reject(plan, rj)
 		}
-		return nil, err
+		return nil, e.failed(plan, err)
 	}
 	if len(plan.Tables) == 0 {
 		return r, nil
@@ -228,6 +238,7 @@ func (e *hushEngine) finish(plan *sqlx.Plan, r *mysql.Result, err error) (*mysql
 		return nil, err
 	}
 	if e.stats.denied {
+		metrics.BudgetOverruns.Inc()
 		if err := e.audit(plan, sqlx.CodeBudget); err != nil {
 			return nil, err
 		}
@@ -317,6 +328,11 @@ func (e *hushEngine) startMail(plan *sqlx.Plan, res *sqlx.Result, args []any) er
 		}
 		if !e.hasTemplate(a.Template) {
 			return errTemplate
+		}
+		if a.Vars != nil {
+			if raw, _ := a.Vars.Resolve(args); policy.Over(valueLen(raw), e.sh.lim.MaxMailJSONBytes) {
+				return limitReject("mail_json_bytes")
+			}
 		}
 		vars, err := mailVars(a.Vars, args)
 		if err != nil {
@@ -514,6 +530,9 @@ func (e *hushEngine) Query(sql string) (*mysql.Result, error) {
 		e.after(plan)
 		return r, err
 	}
+	if err := e.attempt(plan); err != nil {
+		return nil, err
+	}
 	r, err := e.run(plan, nil, true)
 	e.after(plan)
 	r, err = e.finish(plan, r, err)
@@ -596,6 +615,9 @@ func (e *hushEngine) Execute(ps *Prepared, args []any) (*mysql.Result, error) {
 		}
 		h.plan, h.gen, plan = np, g, np
 	}
+	if err := e.attempt(plan); err != nil {
+		return nil, err
+	}
 	r, err := e.run(plan, args, false)
 	e.after(plan)
 	r, err = e.finish(plan, r, err)
@@ -618,6 +640,10 @@ func (e *hushEngine) CloseStmt(ps *Prepared) error {
 
 func (e *hushEngine) run(plan *sqlx.Plan, args []any, text bool) (*mysql.Result, error) {
 	r, err := e.runPlan(plan, args, text)
+	if r != nil {
+		// The info text would describe the rewritten statements.
+		r.StatusMessage = ""
+	}
 	var me *mysql.MyError
 	if errors.As(err, &me) || (err == nil && r != nil && resultWarnings(r) > 0) {
 		e.clearDiagnostics()
@@ -674,6 +700,10 @@ func (e *hushEngine) runStmt(plan *sqlx.Plan, st *sqlx.Stmt, args []any, text bo
 	}
 	if err != nil {
 		return nil, err
+	}
+	// The rows are already in memory, bounded by the byte limit of the read.
+	if r.Resultset != nil && policy.Over(len(r.RowDatas), e.sh.lim.MaxResultRows) {
+		return nil, limitReject("result_rows")
 	}
 	if st.Result != nil && r.Resultset != nil && len(r.Fields) > 0 {
 		if acting {
@@ -801,7 +831,7 @@ func (e *hushEngine) bind(slots []sqlx.Arg, args []any, subject string) ([]any, 
 				if err != nil {
 					return nil, &sqlx.Reject{Code: sqlx.CodeUnsupported, Msg: "value not allowed for a sensitive column"}
 				}
-				bidx, err := e.sh.cr.BlindIndex(a.Col.Table, a.Col.Column, []byte(norm))
+				bidx, err := e.blindIndex(a, []byte(norm))
 				if err != nil {
 					return nil, errCrypto
 				}
@@ -1079,11 +1109,16 @@ func (e *hushEngine) reveal(col *sqlx.Sensitive, subject string) bool {
 	if subtle.ConstantTimeCompare([]byte(c.Sub), []byte(subject)) != 1 {
 		return false
 	}
-	if !e.sh.opt.Budgets.Take(e.role) {
+	// Revocation is re-checked at use, like expiry, and before any budget is spent.
+	if e.sh.opt.Verifier.Revoked(c, e.sh.opt.Now()) {
+		return false
+	}
+	if !e.takeBudget() {
 		e.stats.denied = true
 		return false
 	}
 	e.stats.revealed++
+	metrics.Reveals.Inc()
 	return true
 }
 
@@ -1099,6 +1134,7 @@ func (e *hushEngine) cellValue(col *sqlx.Sensitive, subject string, stored []byt
 	if e.reveal(col, subject) {
 		return string(pt)
 	}
+	metrics.Masks.Inc()
 	return policy.Mask(col.Mask, string(pt))
 }
 

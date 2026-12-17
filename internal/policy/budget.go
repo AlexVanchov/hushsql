@@ -1,15 +1,18 @@
 package policy
 
 import (
+	"strconv"
 	"sync"
 	"time"
 )
 
 // Budgets counts plaintext reveals per role in fixed one-minute windows
 // shared by all sessions (D38). Unknown roles and budget 0 never grant.
+// A role's budget_scope can give each user or session its own counter.
 type Budgets struct {
 	mu     sync.Mutex
 	limits map[string]int
+	scopes map[string]string
 	used   map[string]int
 	window int64
 	now    func() time.Time
@@ -19,10 +22,11 @@ func NewBudgets(p *Policy, now func() time.Time) *Budgets {
 	if now == nil {
 		now = time.Now
 	}
-	b := &Budgets{limits: map[string]int{}, used: map[string]int{}, now: now}
+	b := &Budgets{limits: map[string]int{}, scopes: map[string]string{}, used: map[string]int{}, now: now}
 	if p != nil {
 		for name, r := range p.Roles {
 			b.limits[name] = r.PlaintextBudget
+			b.scopes[name] = r.BudgetScope
 		}
 	}
 	return b
@@ -30,6 +34,12 @@ func NewBudgets(p *Policy, now func() time.Time) *Budgets {
 
 // Take uses one unit of role's budget for the current minute.
 func (b *Budgets) Take(role string) bool {
+	return b.TakeFor(role, "", 0)
+}
+
+// TakeFor uses one unit of the counter the role's budget_scope selects:
+// the role's, the user's or the session's.
+func (b *Budgets) TakeFor(role, user string, session uint32) bool {
 	if b == nil {
 		return false
 	}
@@ -44,9 +54,17 @@ func (b *Budgets) Take(role string) bool {
 		b.window = w
 		clear(b.used)
 	}
-	if b.used[role] >= limit {
+	// NUL cannot occur in a YAML key, so scoped keys never collide with a role.
+	key := role
+	switch b.scopes[role] {
+	case BudgetScopeUser:
+		key = role + "\x00u" + user
+	case BudgetScopeSession:
+		key = role + "\x00s" + strconv.FormatUint(uint64(session), 10)
+	}
+	if b.used[key] >= limit {
 		return false
 	}
-	b.used[role]++
+	b.used[key]++
 	return true
 }

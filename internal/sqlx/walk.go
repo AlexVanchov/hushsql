@@ -2,6 +2,7 @@ package sqlx
 
 import (
 	"reflect"
+	"strings"
 
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	driver "github.com/pingcap/tidb/pkg/parser/test_driver"
@@ -21,6 +22,10 @@ type facts struct {
 	sendMail []*ast.FuncCallExpr
 	aliases  []string // lower-cased select-field, table and derived-column aliases
 	userVars []string // user variable names, as written
+	schemas  []string // every schema qualifier and database name, as written
+	funcs    []*ast.FuncCallExpr
+	intoFile bool // SELECT ... INTO OUTFILE or DUMPFILE
+	global   bool // assignment to a global, persisted or instance variable
 }
 
 var (
@@ -61,6 +66,9 @@ func (f *facts) walk(v reflect.Value, seen map[uintptr]bool) {
 			if !sf.IsExported() && !sf.Anonymous {
 				continue
 			}
+			if sf.Name == "Schema" || sf.Name == "DBName" {
+				f.noteSchema(v.Field(i))
+			}
 			f.walk(v.Field(i), seen)
 		}
 	case reflect.Slice, reflect.Array:
@@ -74,6 +82,15 @@ func (f *facts) walk(v reflect.Value, seen map[uintptr]bool) {
 		for i := 0; i < v.Len(); i++ {
 			f.walk(v.Index(i), seen)
 		}
+	}
+}
+
+func (f *facts) noteSchema(v reflect.Value) {
+	switch {
+	case v.Kind() == reflect.String:
+		f.schemas = append(f.schemas, v.String())
+	case v.Type() == ciStrType:
+		f.schemas = append(f.schemas, v.Field(0).String())
 	}
 }
 
@@ -92,8 +109,13 @@ func (f *facts) note(x any) {
 	case *ast.AggregateFuncExpr, *ast.WindowFuncExpr:
 		f.aggr = true
 	case *ast.FuncCallExpr:
+		f.funcs = append(f.funcs, n)
 		if n.FnName.L == sendMailName {
 			f.sendMail = append(f.sendMail, n)
+		}
+	case *ast.SelectIntoOption:
+		if n.Tp != ast.SelectIntoVars {
+			f.intoFile = true
 		}
 	case *ast.VariableExpr:
 		if !n.IsSystem {
@@ -102,6 +124,10 @@ func (f *facts) note(x any) {
 	case *ast.VariableAssignment:
 		if !n.IsSystem {
 			f.userVars = append(f.userVars, n.Name)
+		}
+		// A dotted system variable name is a scope the parser did not recognise (@@persist.x).
+		if n.IsGlobal || n.IsInstance || n.IsSystem && strings.Contains(n.Name, ".") {
+			f.global = true
 		}
 	case *ast.Join:
 		if n.NaturalJoin {

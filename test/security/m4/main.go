@@ -20,6 +20,8 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/AlexVanchov/hushsql/internal/testkit"
 )
 
 const (
@@ -55,7 +57,7 @@ func env(k, d string) string {
 
 func dsnFor(user, pass string) string {
 	return fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?interpolateParams=false&maxAllowedPacket=0",
-		user, pass, env("HUSH_HOST", "hushsql"), env("HUSH_PORT", "3306"), env("HUSH_DB", "hushtest"))
+		user, pass, env("HUSH_HOST", "hushsql"), env("HUSH_PORT", "3306"), env("HUSH_DB", "hushtest")) + testkit.DSNParam()
 }
 
 func rawDSN() string {
@@ -166,8 +168,8 @@ func withSess(user, pass string, fn func(s *sess) error) error {
 	return fn(s)
 }
 
-func asMailer(fn func(s *sess) error) error { return withSess("mailer", "mailer-pass", fn) }
-func asApp(fn func(s *sess) error) error    { return withSess("app", "app-pass", fn) }
+func asMailer(fn func(s *sess) error) error { return withSess("mailer", "mailer-test-password", fn) }
+func asApp(fn func(s *sess) error) error    { return withSess("app", "app-test-password", fn) }
 
 func isRejected(err error, code string) error {
 	if err == nil {
@@ -656,7 +658,7 @@ func register() {
 		})
 	})
 
-	for _, u := range []struct{ user, pass string }{{"app", "app-pass"}, {"plain", "plain-pass"}} {
+	for _, u := range []struct{ user, pass string }{{"app", "app-test-password"}, {"plain", "plain-test-password"}} {
 		u := u
 		add("role_without_action_HSH006_"+u.user, func() error {
 			if err := sinkClear(); err != nil {

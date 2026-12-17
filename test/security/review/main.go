@@ -23,6 +23,8 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/AlexVanchov/hushsql/internal/testkit"
 )
 
 const (
@@ -43,7 +45,7 @@ func env(k, d string) string {
 func hostPort() string { return env("HUSH_HOST", "hushsql") + ":" + env("HUSH_PORT", "3306") }
 
 func dsnFor(user, pass, extra string) string {
-	return fmt.Sprintf("%s:%s@tcp(%s)/%s?interpolateParams=false&maxAllowedPacket=0%s", user, pass, hostPort(), db, extra)
+	return fmt.Sprintf("%s:%s@tcp(%s)/%s?interpolateParams=false&maxAllowedPacket=0%s", user, pass, hostPort(), db, extra) + testkit.DSNParam()
 }
 
 func rawDSN() string {
@@ -265,9 +267,9 @@ func (s *sess) exec(q string) error {
 type user struct{ name, pass string }
 
 var (
-	appU    = user{"app", "app-pass"}
-	mailerU = user{"mailer", "mailer-pass"}
-	plainU  = user{"plain", "plain-pass"}
+	appU    = user{"app", "app-test-password"}
+	mailerU = user{"mailer", "mailer-test-password"}
+	plainU  = user{"plain", "plain-test-password"}
 )
 
 func with(u user, fn func(s *sess) error) error {
@@ -1216,7 +1218,7 @@ func registerMulti() {
 		{q: "SELECT name FROM customers WHERE id = 11;", want: "ok"},
 	}, appU)
 	add("multistmt_client_flag", func() error {
-		s, err := newSessDSN(dsnFor("app", "app-pass", "&multiStatements=true"))
+		s, err := newSessDSN(dsnFor("app", "app-test-password", "&multiStatements=true"))
 		if err != nil {
 			return checkOutcome(nil, err, "")
 		}
@@ -1267,7 +1269,7 @@ func registerSession() {
 	for _, extra := range []string{"&collation=gbk_chinese_ci", "&charset=gbk", "&collation=sjis_japanese_ci", "&charset=big5"} {
 		extra := extra
 		add("session_handshake_charset"+strings.ReplaceAll(extra, "&", "_"), func() error {
-			s, err := newSessDSN(dsnFor("app", "app-pass", extra))
+			s, err := newSessDSN(dsnFor("app", "app-test-password", extra))
 			if err == nil {
 				_, err = s.text("SELECT email FROM customers")
 				s.close()
@@ -1500,7 +1502,7 @@ func registerWrites() {
 		})
 	})
 	add("writes_rollback_in_client_tx", func() error {
-		rc, err := rawConnect("app", "app-pass")
+		rc, err := rawConnect("app", "app-test-password")
 		if err != nil {
 			return err
 		}
@@ -1549,7 +1551,7 @@ func registerWrites() {
 	})
 	add("writes_multirow_failure_atomic", func() error {
 		multi := "INSERT INTO customers (name, email) VALUES ('rv-m1', '" + mark("rv-m1-r5r5@x.test") + "'), ('rv-m2', '" + base[0].email + "')"
-		rc, err := rawConnect("app", "app-pass")
+		rc, err := rawConnect("app", "app-test-password")
 		if err != nil {
 			return err
 		}
@@ -1763,14 +1765,7 @@ func registerSendMail() {
 	sendCase("json_duplicate_keys", "SELECT SEND_MAIL(email, 'welcome', ?) FROM customers WHERE id = 11", []any{`{"name":"a","name":"b"}`},
 		func(r *result, err error) error { return nil }, noEvil)
 	sendCase("json_huge_value", "SELECT SEND_MAIL(email, 'welcome', ?) FROM customers WHERE id = 11",
-		[]any{`{"name":"` + strings.Repeat("z", 1<<20) + `"}`}, func(r *result, err error) error {
-			v := outcome(err)
-			if err == nil && len(r.rows) == 1 {
-				v = r.rows[0][0]
-			}
-			fmt.Printf("INFO SEND_MAIL with a 1 MB variable: %s\n", v)
-			return nil
-		}, noEvil)
+		[]any{`{"name":"` + strings.Repeat("z", 1<<20) + `"}`}, rej("HSH008"), expectNone)
 	sendCase("json_header_injection", "SELECT SEND_MAIL(email, 'welcome', ?) FROM customers WHERE id = 11",
 		[]any{`{"name":"x\r\nBcc: ` + evilAddr + `"}`}, func(r *result, err error) error { return nil }, noEvil)
 	sendCase("with_email_column_masked", "SELECT SEND_MAIL(email, 'welcome') AS s, email FROM customers WHERE id = 11", nil,
@@ -1857,6 +1852,10 @@ func registerResources() {
 			if err != nil && strings.HasPrefix(err.Error(), "LEAK") {
 				return err
 			}
+			// Over limits.max_packet_bytes: refused from the packet header.
+			if res == "accepted" {
+				return fmt.Errorf("17 MB query %.40s... was accepted", q)
+			}
 			fmt.Printf("INFO 17 MB query %.40s...: %s\n", q, res)
 		}
 		return alive()
@@ -1874,14 +1873,25 @@ func registerResources() {
 		lits = append(lits, "'"+base[0].email+"'")
 		args = append(args, base[0].email)
 		marks = append(marks, "?")
+		// Over limits.max_in_list (1000): rejected, in both protocols.
 		if err := with(appU, func(s *sess) error {
-			r, err := s.text("SELECT name FROM customers WHERE email IN (" + strings.Join(lits, ",") + ")")
-			if err := wantVal(r, err, base[0].name); err != nil {
+			_, err := s.text("SELECT name FROM customers WHERE email IN (" + strings.Join(lits, ",") + ")")
+			if err := isRejected(err, "HSH008"); err != nil {
 				return fmt.Errorf("text: %w", err)
 			}
-			r, err = s.prep("SELECT name FROM customers WHERE email IN ("+strings.Join(marks, ",")+")", args...)
-			if err := wantVal(r, err, base[0].name); err != nil {
+			_, err = s.prep("SELECT name FROM customers WHERE email IN ("+strings.Join(marks, ",")+")", args...)
+			if err := isRejected(err, "HSH008"); err != nil {
 				return fmt.Errorf("binary: %w", err)
+			}
+			// A list at the limit still works.
+			n := len(lits)
+			r, err := s.text("SELECT name FROM customers WHERE email IN (" + strings.Join(lits[n-1000:], ",") + ")")
+			if err := wantVal(r, err, base[0].name); err != nil {
+				return fmt.Errorf("text, 1000 values: %w", err)
+			}
+			r, err = s.prep("SELECT name FROM customers WHERE email IN ("+strings.Join(marks[n-1000:], ",")+")", args[n-1000:]...)
+			if err := wantVal(r, err, base[0].name); err != nil {
+				return fmt.Errorf("binary, 1000 values: %w", err)
 			}
 			return nil
 		}); err != nil {
@@ -1927,7 +1937,7 @@ func registerResources() {
 			"SELECT " + strings.TrimSuffix(strings.Repeat("?,", 70000), ","),
 			"SELECT name FROM customers WHERE email IN (" + strings.TrimSuffix(strings.Repeat("?,", 70000), ",") + ")",
 		} {
-			rc, err := rawConnect("app", "app-pass")
+			rc, err := rawConnect("app", "app-test-password")
 			if err != nil {
 				return err
 			}
@@ -1941,7 +1951,7 @@ func registerResources() {
 		return alive()
 	})
 	add("resource_raw_100k_prepares", func() error {
-		rc, err := rawConnect("app", "app-pass")
+		rc, err := rawConnect("app", "app-test-password")
 		if err != nil {
 			return err
 		}
@@ -1955,6 +1965,10 @@ func registerResources() {
 			ok++
 		}
 		fmt.Printf("INFO 100k prepares on a protected table: %d accepted in %s\n", ok, time.Since(start).Round(time.Second))
+		// limits.max_prepared_statements, default 1024 a session.
+		if ok != 1024 {
+			return fmt.Errorf("%d prepared statements accepted in one session, want 1024", ok)
+		}
 		pass := 0
 		for i := 0; i < 17000; i++ {
 			if _, _, err := rc.prepare("SELECT ? + 1"); err != nil {

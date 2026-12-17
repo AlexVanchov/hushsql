@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"crypto/sha1"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -10,6 +9,11 @@ import (
 	"net"
 	"strings"
 	"time"
+
+	"github.com/go-mysql-org/go-mysql/client"
+	"github.com/go-mysql-org/go-mysql/mysql"
+
+	"github.com/AlexVanchov/hushsql/internal/testkit"
 )
 
 // raw is a minimal MySQL protocol client for packets a driver will not send.
@@ -68,19 +72,6 @@ func (rc *raw) command(p []byte) error {
 	return rc.write(p)
 }
 
-func scramble(salt []byte, pass string) []byte {
-	h1 := sha1.Sum([]byte(pass))
-	h2 := sha1.Sum(h1[:])
-	h := sha1.New()
-	h.Write(salt)
-	h.Write(h2[:])
-	h3 := h.Sum(nil)
-	for i := range h3 {
-		h3[i] ^= h1[i]
-	}
-	return h3
-}
-
 func errPacket(p []byte) error {
 	if len(p) < 3 || p[0] != 0xff {
 		return nil
@@ -92,66 +83,25 @@ func errPacket(p []byte) error {
 	return &rawErr{code: binary.LittleEndian.Uint16(p[1:3]), msg: msg}
 }
 
+// rawConnect logs in with the client library (TLS, verified against the
+// test CA) and then takes over the socket for hand-built packets.
 func rawConnect(user, pass string) (*raw, error) {
-	c, err := net.DialTimeout("tcp", hostPort(), 5*time.Second)
+	opts := append(testkit.Options(), func(c *client.Conn) error {
+		// The parser below expects classic EOF packets.
+		c.UnsetCapability(mysql.CLIENT_DEPRECATE_EOF)
+		return nil
+	})
+	cc, err := client.Connect(hostPort(), user, pass, db, opts...)
 	if err != nil {
+		var me *mysql.MyError
+		if errors.As(err, &me) {
+			return nil, &rawErr{code: me.Code, msg: me.Message}
+		}
 		return nil, err
 	}
-	_ = c.SetDeadline(time.Now().Add(5 * time.Minute))
-	rc := &raw{c: c, r: bufio.NewReaderSize(c, 1<<16)}
-	hs, err := rc.read()
-	if err != nil || len(hs) < 40 || hs[0] != 10 {
-		c.Close()
-		return nil, errors.New("bad handshake")
-	}
-	p := 1 + strings.IndexByte(string(hs[1:]), 0) + 1 + 4
-	salt := append([]byte(nil), hs[p:p+8]...)
-	p += 8 + 1 + 2 + 1 + 2 + 2
-	alen := int(hs[p])
-	p += 1 + 10
-	n := alen - 8
-	if n < 13 {
-		n = 13
-	}
-	salt = append(salt, hs[p:p+n-1]...)
-	const caps = 0x1 | 0x8 | 0x200 | 0x2000 | 0x8000 | 0x80000
-	var resp []byte
-	resp = binary.LittleEndian.AppendUint32(resp, caps)
-	resp = binary.LittleEndian.AppendUint32(resp, 1<<24)
-	resp = append(resp, 255)
-	resp = append(resp, make([]byte, 23)...)
-	resp = append(resp, user...)
-	resp = append(resp, 0, 20)
-	resp = append(resp, scramble(salt, pass)...)
-	resp = append(resp, db...)
-	resp = append(resp, 0)
-	resp = append(resp, "mysql_native_password"...)
-	resp = append(resp, 0)
-	if err := rc.write(resp); err != nil {
-		c.Close()
-		return nil, err
-	}
-	ok, err := rc.read()
-	if err == nil && len(ok) > 0 && ok[0] == 0xfe {
-		i := strings.IndexByte(string(ok[1:]), 0)
-		if i >= 0 {
-			ns := ok[2+i:]
-			if len(ns) > 0 && ns[len(ns)-1] == 0 {
-				ns = ns[:len(ns)-1]
-			}
-			if err = rc.write(scramble(ns, pass)); err == nil {
-				ok, err = rc.read()
-			}
-		}
-	}
-	if err != nil || len(ok) == 0 || ok[0] != 0 {
-		c.Close()
-		if e := errPacket(ok); e != nil {
-			return nil, e
-		}
-		return nil, errors.New("authentication failed")
-	}
-	return rc, nil
+	nc := cc.Conn.Conn
+	_ = nc.SetDeadline(time.Now().Add(5 * time.Minute))
+	return &raw{c: nc, r: bufio.NewReaderSize(nc, 1<<16)}, nil
 }
 
 // skipEOFBlock reads definition packets up to and including an EOF packet.
@@ -261,7 +211,7 @@ func rawGarbage() error {
 		{0x1b, 0, 0}, {0x1b, 1, 0}, {0x1b}, {0x0e}, {0x0d}, {0x08}, {0x02}, {0x02, 'm', 'y', 's', 'q', 'l'}, {0x0a}, {0x0c, 1, 0, 0, 0},
 	}
 	for i, g := range garbage {
-		rc, err := rawConnect("app", "app-pass")
+		rc, err := rawConnect("app", "app-test-password")
 		if err != nil {
 			return fmt.Errorf("packet %d: connect: %v", i, err)
 		}
@@ -283,7 +233,7 @@ func rawGarbage() error {
 		}
 	}
 	// a header that announces more bytes than follow, then a hang-up
-	rc, err := rawConnect("app", "app-pass")
+	rc, err := rawConnect("app", "app-test-password")
 	if err != nil {
 		return err
 	}
@@ -293,7 +243,7 @@ func rawGarbage() error {
 }
 
 func rawLongData() error {
-	rc, err := rawConnect("app", "app-pass")
+	rc, err := rawConnect("app", "app-test-password")
 	if err != nil {
 		return err
 	}

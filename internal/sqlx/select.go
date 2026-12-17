@@ -280,13 +280,9 @@ func (c *classifier) rewriteWhere(e ast.ExprNode, tg *target) (ast.ExprNode, err
 			return x, nil
 		case opcode.EQ:
 			if col, sv := c.sensCol(x.L, tg); col != nil {
-				if err := c.bidxCompare(col, sv, x.R, tg); err != nil {
-					return nil, err
-				}
+				return c.bidxCompare(x, col, sv, x.R), nil
 			} else if col, sv := c.sensCol(x.R, tg); col != nil {
-				if err := c.bidxCompare(col, sv, x.L, tg); err != nil {
-					return nil, err
-				}
+				return c.bidxCompare(x, col, sv, x.L), nil
 			}
 		}
 		return x, nil
@@ -297,9 +293,18 @@ func (c *classifier) rewriteWhere(e ast.ExprNode, tg *target) (ast.ExprNode, err
 					return x, nil
 				}
 			}
+			ids := c.lookupIDs()
+			var list []ast.ExprNode
 			for _, it := range x.List {
 				v, _ := c.sensitiveValue(it, false)
+				if ids != nil {
+					list = append(list, c.lookupList(sv, v, ids)...)
+					continue
+				}
 				c.b.over[it] = Arg{Kind: ArgBidx, Col: sv, Value: v}
+			}
+			if ids != nil {
+				x.List = list
 			}
 			c.toBidx(col)
 		}
@@ -327,14 +332,18 @@ func (c *classifier) sensCol(e ast.ExprNode, tg *target) (*ast.ColumnNameExpr, *
 	return ce, sv
 }
 
-func (c *classifier) bidxCompare(col *ast.ColumnNameExpr, sv *Sensitive, val ast.ExprNode, tg *target) error {
+// bidxCompare turns an equality into a blind-index comparison; under a key ring it must match any key.
+func (c *classifier) bidxCompare(x ast.ExprNode, col *ast.ColumnNameExpr, sv *Sensitive, val ast.ExprNode) ast.ExprNode {
 	v, ok := c.sensitiveValue(val, false)
 	if !ok {
-		return nil
+		return x
+	}
+	c.toBidx(col)
+	if ids := c.lookupIDs(); ids != nil {
+		return &ast.ParenthesesExpr{Expr: &ast.PatternInExpr{Expr: col, List: c.lookupList(sv, v, ids)}}
 	}
 	c.b.over[val] = Arg{Kind: ArgBidx, Col: sv, Value: v}
-	c.toBidx(col)
-	return nil
+	return x
 }
 
 // toBidx points a sensitive column reference at its blind-index column.

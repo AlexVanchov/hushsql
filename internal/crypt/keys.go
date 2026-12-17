@@ -41,6 +41,15 @@ type fileProvider struct {
 // surrounding whitespace allowed, with no permission bits for group or other.
 // The key gets id 1.
 func NewFileProvider(path string) (KeyProvider, error) {
+	key, err := readKeyFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return &fileProvider{key: key}, nil
+}
+
+// readKeyFile is shared with the ring, so every key file meets the same rules.
+func readKeyFile(path string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -75,12 +84,14 @@ func NewFileProvider(path string) (KeyProvider, error) {
 	if _, err := hex.Decode(key, text); err != nil {
 		return nil, errKeyFileFormat
 	}
-	return &fileProvider{key: key}, nil
+	return key, nil
 }
 
 func (p *fileProvider) Current() (uint32, []byte, error) {
 	return fileKeyID, bytes.Clone(p.key), nil
 }
+
+func (p *fileProvider) IDs() []uint32 { return []uint32{fileKeyID} }
 
 func (p *fileProvider) Key(id uint32) ([]byte, error) {
 	if id != fileKeyID {

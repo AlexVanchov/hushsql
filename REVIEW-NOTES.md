@@ -148,11 +148,12 @@ The output of every probe is checked for plaintext markers and for the stored ci
 
 ## Known gaps
 
-- **Backend privileges** (medium). Clients act with the proxy's backend account, which is root in `deploy/`. Deployments need a least-privilege backend account.
-  - Clients can run `SET GLOBAL` (for example `init_connect`) and `SHOW PROCESSLIST`, and can read `mysql.*`.
-  - A client can turn on the general log to a table through the proxy (`SET GLOBAL general_log = ON, log_output = 'TABLE'`; verified). MySQL then logs executed statements with their parameter values in `mysql.general_log`. Those values include other sessions' blind indexes and ciphertexts.
-  - They can also read the `performance_schema` and `sys` tables that are not denied. Those show other sessions' rewritten SQL, which has `?` placeholders and no values.
-  - The table deny list in findings 1 and 3 covers only the tables found to hold blind indexes.
+- **Backend privileges** (was medium). Closed after the review, in gate 5 (D75–D82); tests are in `test/security/prod` and `internal/sqlx/admin_test.go`.
+  - `deploy/` now uses the account `hushproxy`, which has schema-level privileges on the test schemas only. The server refuses to start with a more privileged account.
+  - Administrative statements and system schemas are rejected `HSH007` for every role, in both protocols. The general-log attack (`SET GLOBAL general_log = ON, log_output = 'TABLE'`, then reading `mysql.general_log`) fails at the server, and MySQL refuses it to the account as well (1227, 1142). The same holds for `SHOW PROCESSLIST`, `information_schema.processlist`, `KILL`, `mysql.*`, `performance_schema.*`, `sys.*`, `USE mysql`, `INTO OUTFILE` and `LOAD DATA`.
+  - The table deny list of findings 1 and 3 still answers `HSH004`; it is now a subset of the system-schema rule.
+  - Not re-run: the new black-box cases were not executed against the code from before this change. The attack was verified on that code during the review (see the previous version of this entry).
+  - Remaining: all proxy sessions are still one MySQL account. They can signal each other with named locks, notice each other's row locks by waiting, and read aggregate counters and table statistics. The deny list depends on the TiDB parser reading a statement as MySQL does. Details are in `REPORT.md`.
 - **Tokens without `tbl`** (low). They still reveal the matching subject in every protected table. Issuers must set `tbl` when subject ids overlap; no policy setting makes the claim mandatory.
 - **String subjects under a non-strict `sql_mode`** (low, integrity only). A value with characters outside the column's character set can be stored as another string, which leaves the row undecryptable. Length and integer range are checked; the character set is not.
 - **Masks by design** (low, documented leak, D36/D48). `email` shows the domain. `last4` shows 4 of 5 characters for a 5-character value.
@@ -161,15 +162,22 @@ The output of every probe is checked for plaintext markers and for the stored ci
 
 ## Unbounded resources
 
-In every case below, the server stayed up and later connections worked. "INFO" lines in the gate output give the measured outcomes. None of these has a proxy-side quota.
+In every case below, the server stayed up and later connections worked. "INFO" lines in the gate output give the measured outcomes. At the time of the review none of these had a proxy-side quota. Each now has one (`limits:`, D118–D127), and each measured case is a test in `test/security/prod` (`limits:*`) and, where the review suite had a probe, an assertion there (`main:resource_*`, `main:sendmail_json_huge_value`). The original findings are kept below, each followed by what happens now.
 
 - **Prepared statements on protected tables** are held only by the proxy: 100 000 in one session were accepted, in about 23 s. Pass-through statements stop at the backend's `max_prepared_stmt_count` (16 382).
+  - Now: 1024 open statements per session (`max_prepared_statements`), protected or not; the next prepare gets `HSH008` and the session goes on. Test: `limits:100k_prepares_capped`.
 - **Packet and query size.** The proxy reads and buffers any size. 17 MB queries were accepted, for both protected and pass-through statements. The backend's `max_allowed_packet` applies only after that.
+  - Now: a statement over 16 MiB (`max_packet_bytes`) is refused with error 1153 when the header of the packet that would exceed the limit arrives, and the connection is closed; up to 16 MiB - 1 (one protocol packet) is buffered before that. A statement over 4 MiB (`max_query_bytes`) gets `HSH008` after it has been read. Tests: `limits:17MB_query_refused`, `limits:5MB_query_rejected`.
 - **Result sets** are fully buffered in proxy memory (D44).
+  - Now: still buffered, but the read stops at 64 MiB per statement (`max_result_bytes`, any table; `HSH008`, the session ends), and a result from a protected table may have 100 000 rows (`max_result_rows`, checked after the read; `HSH008`, the session goes on). Tests: `limits:huge_result_bytes_ends_session`, `limits:huge_protected_result_rejected`.
 - **Parameters:**
   - up to the protocol limit of 65 535;
   - a 10 000-item IN list on a sensitive column becomes 10 000 session variables or placeholders;
   - statements with 70 000 placeholders are refused by the backend (1390).
+  - Now: a statement on a protected table may have 4096 placeholders (`max_parameters`) and compare 1000 values with sensitive columns (`max_in_list`); beyond that `HSH008`. Pass-through statements keep the protocol limit. Tests: `limits:10k_in_list_rejected`, `limits:too_many_parameters_rejected`.
 - **SEND_MAIL variables:** a 1 MB JSON value is accepted and queued.
+  - Now: the variables argument may have 64 KiB (`max_mail_json_bytes`); beyond that `HSH008` before any row is read, and nothing is sent. Test: `limits:1MB_mail_json_rejected`.
 - **The learn-mode shape registry** grows by one entry for each new statement shape.
+  - Now: it stops recording at 10 000 shapes (`max_shapes`), logs that once and counts each shape left out; statements still run. Unit test: `TestShapesCap`.
+- **Not in the review, added with the limits:** connection counts (200 in total, 100 per user), a login that never completes (10 s), idle sessions (1 h), statement time (`statement_timeout`, 5 m), and a backend that has no free connections (clean error 1040). Tests: `limits:connections_per_user`, `limits:silent_client_dropped_at_handshake`, `limits:statement_timeout`, `limits:backend_exhaustion_is_a_clean_error`; the total and idle limits are unit tests (`TestConnectionLimits`, `TestTimeouts`).
 - **Nesting depth is bounded**, so it is not in this list. The parser rejects ASTs deeper than about 10 000 levels with `HSH004`. This was measured up to 1 000 000 levels of parentheses, `NOT`, `+` and `OR` chains, with no crash. At 9 000 levels the backend itself refuses a `+` chain (1436, thread stack).

@@ -1,13 +1,43 @@
 name: hushsql
 
+# The server runs as the invoking user (HUSH_UID/HUSH_GID, exported by the
+# Makefile and the gate scripts) so it can read the mode-600 key files.
+x-hushsql-build: &hushsql-build
+  context: ..
+  dockerfile: deploy/Dockerfile
+  args:
+    HUSH_UID: ${HUSH_UID:-1000}
+    HUSH_GID: ${HUSH_GID:-1000}
+
+x-hushsql-hardening: &hushsql-hardening
+  user: "${HUSH_UID:-1000}:${HUSH_GID:-1000}"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/hushsql", "healthcheck"]
+    interval: 3s
+    timeout: 3s
+    retries: 20
+    start_period: 2s
+
 services:
   mysql:
     image: mysql:8.4
     environment:
       MYSQL_ROOT_PASSWORD: hush-test-root
       MYSQL_DATABASE: hushtest
+    # A certificate from the test CA, so the server can verify its backend.
+    command:
+      - --ssl-ca=/etc/mysql-tls/ca.pem
+      - --ssl-cert=/etc/mysql-tls/cert.pem
+      - --ssl-key=/etc/mysql-tls/key.pem
     volumes:
       - mysql-data:/var/lib/mysql
+      - ./mysql-init:/docker-entrypoint-initdb.d:ro
+      - ./secrets/mysql-ca.pem:/etc/mysql-tls/ca.pem:ro
+      - ./secrets/mysql-cert.pem:/etc/mysql-tls/cert.pem:ro
+      - ./secrets/mysql-key.pem:/etc/mysql-tls/key.pem:ro
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-phush-test-root"]
       interval: 3s
@@ -25,41 +55,47 @@ services:
       start_period: 2s
 
   hushsql:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
+    <<: *hushsql-hardening
+    build: *hushsql-build
     depends_on:
       mysql:
         condition: service_healthy
     volumes:
       - ./hushsql.yaml:/etc/hushsql/hushsql.yaml:ro
-      - ./secrets:/etc/hushsql/secrets:ro
+      # Only what the server reads: the token signing key stays outside.
+      - ./secrets/master.key:/etc/hushsql/secrets/master.key:ro
+      - ./secrets/auth.pub:/etc/hushsql/secrets/auth.pub:ro
+      - ./secrets/tls-cert.pem:/etc/hushsql/secrets/tls-cert.pem:ro
+      - ./secrets/tls-key.pem:/etc/hushsql/secrets/tls-key.pem:ro
+      - ./secrets/ca.pem:/etc/hushsql/secrets/ca.pem:ro
       - hushsql-data:/var/lib/hushsql
-    healthcheck:
-      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3306"]
-      interval: 3s
-      timeout: 3s
-      retries: 20
-      start_period: 2s
 
   hushsql-enforce:
+    <<: *hushsql-hardening
     profiles: ["test"]
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
+    build: *hushsql-build
     depends_on:
       mysql:
         condition: service_healthy
     volumes:
       - ./hushsql-enforce.yaml:/etc/hushsql/hushsql.yaml:ro
-      - ./secrets:/etc/hushsql/secrets:ro
+      # Only what the server reads: the token signing key stays outside.
+      - ./secrets/master.key:/etc/hushsql/secrets/master.key:ro
+      - ./secrets/auth.pub:/etc/hushsql/secrets/auth.pub:ro
+      - ./secrets/tls-cert.pem:/etc/hushsql/secrets/tls-cert.pem:ro
+      - ./secrets/tls-key.pem:/etc/hushsql/secrets/tls-key.pem:ro
+      - ./secrets/ca.pem:/etc/hushsql/secrets/ca.pem:ro
       - hushsql-data:/var/lib/hushsql
-    healthcheck:
-      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3306"]
-      interval: 3s
-      timeout: 3s
-      retries: 20
-      start_period: 2s
+
+  # File work on the data volume for the gates: the server image has no shell.
+  datatool:
+    profiles: ["test"]
+    image: mysql:8.4
+    user: "${HUSH_UID:-1000}:${HUSH_GID:-1000}"
+    network_mode: none
+    entrypoint: ["bash", "-c"]
+    volumes:
+      - hushsql-data:/var/lib/hushsql
 
   compat-go:
     profiles: ["test"]
@@ -70,26 +106,35 @@ services:
       HUSH_HOST: ${HUSH_HOST:-hushsql}
       HUSH_PORT: ${HUSH_PORT:-3306}
       HUSH_USER: ${HUSH_USER:-app}
-      HUSH_PASSWORD: ${HUSH_PASSWORD:-app-pass}
+      HUSH_PASSWORD: ${HUSH_PASSWORD:-app-test-password}
       HUSH_DB: ${HUSH_DB:-hushtest}
+      # Every suite verifies the server certificate against the test CA.
+      HUSH_TLS_CA: /run/secrets/ca.pem
+      HUSH_TLS_WRONG_CA: /run/secrets/wrong-ca.pem
+    volumes: &ca-volumes
+      - ./secrets/ca.pem:/run/secrets/ca.pem:ro
+      - ./secrets/wrong-ca.pem:/run/secrets/wrong-ca.pem:ro
 
   compat-php:
     profiles: ["test"]
     build:
       context: ../test/compat/php
     environment: *hush-env
+    volumes: *ca-volumes
 
   compat-node:
     profiles: ["test"]
     build:
       context: ../test/compat/node
     environment: *hush-env
+    volumes: *ca-volumes
 
   compat-laravel:
     profiles: ["test"]
     build:
       context: ../test/compat/laravel
     environment: *hush-env
+    volumes: *ca-volumes
 
   security-m2:
     profiles: ["test"]
@@ -97,6 +142,7 @@ services:
       context: ..
       dockerfile: test/security/m2/Dockerfile
     environment: *hush-env
+    volumes: *ca-volumes
 
   security-m3:
     profiles: ["test"]
@@ -108,6 +154,8 @@ services:
       HUSH_AUTH_KEY: /run/secrets/auth.key
     volumes:
       - ./secrets/auth.key:/run/secrets/auth.key:ro
+      - ./secrets/ca.pem:/run/secrets/ca.pem:ro
+      - ./secrets/wrong-ca.pem:/run/secrets/wrong-ca.pem:ro
       - hushsql-data:/var/lib/hushsql:ro
 
   security-m4:
@@ -124,6 +172,8 @@ services:
       SINK_URL: http://mailsink:8025
     volumes:
       - ./secrets/auth.key:/run/secrets/auth.key:ro
+      - ./secrets/ca.pem:/run/secrets/ca.pem:ro
+      - ./secrets/wrong-ca.pem:/run/secrets/wrong-ca.pem:ro
       - hushsql-data:/var/lib/hushsql:ro
 
   security-review:
@@ -140,7 +190,24 @@ services:
       SINK_URL: http://mailsink:8025
     volumes:
       - ./secrets/auth.key:/run/secrets/auth.key:ro
+      - ./secrets/ca.pem:/run/secrets/ca.pem:ro
+      - ./secrets/wrong-ca.pem:/run/secrets/wrong-ca.pem:ro
       - hushsql-data:/var/lib/hushsql:ro
+
+  security-prod:
+    profiles: ["test"]
+    build:
+      context: ..
+      dockerfile: test/security/prod/Dockerfile
+    environment:
+      <<: *hush-env
+      BACKEND_USER: hushproxy
+      BACKEND_PASSWORD: hushproxy-test-backend
+      HUSH_AUTH_KEY: /run/secrets/auth.key
+    volumes:
+      - ./secrets/auth.key:/run/secrets/auth.key:ro
+      - ./secrets/ca.pem:/run/secrets/ca.pem:ro
+      - ./secrets/wrong-ca.pem:/run/secrets/wrong-ca.pem:ro
 
   sens-go:
     profiles: ["test"]
@@ -150,6 +217,7 @@ services:
     environment:
       <<: *hush-env
       HUSH_SENSITIVE: "1"
+    volumes: *ca-volumes
 
   sens-php:
     profiles: ["test"]
@@ -158,6 +226,7 @@ services:
     environment:
       <<: *hush-env
       HUSH_SENSITIVE: "1"
+    volumes: *ca-volumes
 
   sens-node:
     profiles: ["test"]
@@ -166,6 +235,7 @@ services:
     environment:
       <<: *hush-env
       HUSH_SENSITIVE: "1"
+    volumes: *ca-volumes
 
 volumes:
   mysql-data:

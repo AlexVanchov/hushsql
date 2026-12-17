@@ -1,0 +1,40 @@
+# Test fixture for scripts/gate-5.sh: the server must refuse to start with this policy.
+listen: ":3306"
+tls: {cert: /etc/hushsql/secrets/tls-cert.pem, key: /etc/hushsql/secrets/tls-key.pem, min_version: "1.2", require: true}
+backend:
+  dsn: "hushproxy:hushproxy-test-backend@tcp(mysql:3306)/"
+  tls: {ca: /fixtures-secrets/wrong-ca.pem, mode: verify}
+# Short lockout and statement timeout so the gates can wait them out; the rest are the defaults.
+auth: {max_failures: 10, failure_window: 1m, lockout: 3s}
+limits: {statement_timeout: 15s}
+log: {format: json, level: info}
+shutdown: {grace: 5s}
+keys: {provider: file, path: /etc/hushsql/secrets/master.key}
+subject_tokens: {alg: EdDSA, public_key: /etc/hushsql/secrets/auth.pub}
+users:
+  app: {password_hash: "$argon2id$v=19$m=19456,t=2,p=1$jm89A5QurjkwJ+G66EdIhQ$6QpkKIv77Oe1tWgWOrTJhYqdkauwVVoOhsQh3TiWOzo", role: app}
+  mailer: {password_hash: "$argon2id$v=19$m=19456,t=2,p=1$SOzFumYaBfrNsfKky15RlQ$4Hubub81+9HLkpZb1ltEG6WItzHwTm4vHdmfksj6tZ8", role: mailer}
+  plain: {password_hash: "$argon2id$v=19$m=19456,t=2,p=1$jjCixAIKkXVXLr+NqRcjPw$G3nGFXIjcX9UZAtvxHvAWayI/qO9Au18AcmDRnB4k5Y", role: plain}
+  low: {password_hash: "$argon2id$v=19$m=19456,t=2,p=1$LBHAIeGxP8rbvsCCRt9vNQ$cp50m6A/Ev/fau6Vk6+1VNmBKjaBI6QEd6oiT5ecMo4", role: low}
+tables:
+  customers:
+    subject: id
+    sensitive:
+      email: {normalize: email, mask: email}
+      phone: {normalize: digits, mask: last4}
+  review_accounts:
+    subject: id
+    sensitive:
+      email: {normalize: email, mask: email}
+roles:
+  app: {plaintext_budget: 200/min}
+  mailer: {actions: [SEND_MAIL], plaintext_budget: 0}
+  plain: {plaintext_budget: 0}
+  low: {plaintext_budget: 3/min}
+shapes: {mode: learn, file: /var/lib/hushsql/shapes.json}
+audit: {path: /var/lib/hushsql/audit.jsonl}
+smtp:
+  host: mailsink:1025
+  from: noreply@hushsql.test
+  templates:
+    welcome: {subject: "Welcome", body: "Hello {{name}}"}

@@ -2,21 +2,26 @@ package wire
 
 import (
 	"context"
+	"crypto/rsa"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"regexp"
 	"runtime/debug"
 	"sync"
+	"time"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/server"
 	"github.com/go-mysql-org/go-mysql/stmt"
 	"github.com/pingcap/tidb/pkg/parser/charset"
 
+	"github.com/AlexVanchov/hushsql/internal/authn"
 	"github.com/AlexVanchov/hushsql/internal/backend"
+	"github.com/AlexVanchov/hushsql/internal/metrics"
 	"github.com/AlexVanchov/hushsql/internal/policy"
 	"github.com/AlexVanchov/hushsql/internal/sqlx"
 )
@@ -39,22 +44,53 @@ type Server struct {
 	newEngine EngineFactory
 	mysql     *server.Server
 
-	mu     sync.Mutex
-	ln     net.Listener
-	conns  map[net.Conn]struct{}
-	closed bool
-	wg     sync.WaitGroup
+	lim        policy.Limits
+	auth       *authState
+	certs      *certStore // nil: no TLS
+	requireTLS bool
+
+	mu      sync.Mutex
+	ln      net.Listener
+	conns   map[net.Conn]*session
+	perUser map[string]int
+	closed  bool
+	wg      sync.WaitGroup
 }
 
 func New(pol *policy.Policy, pool *backend.Pool, newEngine EngineFactory) (*Server, error) {
 	if newEngine == nil {
 		newEngine = PassThrough
 	}
-	ms := server.NewServer(ServerVersion, mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, nil)
+	s := &Server{pol: pol, pool: pool, newEngine: newEngine, lim: pol.Limits.WithDefaults(),
+		conns: map[net.Conn]*session{}, perUser: map[string]int{}}
+	var err error
+	if s.auth, err = newAuthState(pol); err != nil {
+		return nil, err
+	}
+	method := mysql.AUTH_NATIVE_PASSWORD
+	var tlsConf *tls.Config
+	var rsaKey *rsa.PrivateKey
+	if pol.TLS.Enabled() {
+		if s.certs, tlsConf, err = serverTLS(pol.TLS); err != nil {
+			return nil, err
+		}
+		s.requireTLS = pol.TLS.Required()
+		method = mysql.AUTH_CACHING_SHA2_PASSWORD
+		rsaKey = unusedRSAKey()
+	}
+	ms := server.NewServerWithAuth(ServerVersion, mysql.DEFAULT_COLLATION_ID, method, rsaKey, tlsConf, &authProvider{srv: s})
 	if err := ms.SetInitialStatus(mysql.SERVER_STATUS_AUTOCOMMIT); err != nil {
 		return nil, err
 	}
-	return &Server{pol: pol, pool: pool, newEngine: newEngine, mysql: ms, conns: map[net.Conn]struct{}{}}, nil
+	// Checked against the declared length, before the payload is read.
+	ms.MaxAllowedPacket = max(s.lim.MaxPacketBytes, 0)
+	// A cursor would keep a whole result per open statement.
+	ms.SetCursorsEnabled(false)
+	if err := ms.SetCapability(mysql.CLIENT_FOUND_ROWS); err != nil {
+		return nil, err
+	}
+	s.mysql = ms
+	return s, nil
 }
 
 func (s *Server) Serve(ln net.Listener) error {
@@ -87,23 +123,41 @@ func (s *Server) Serve(ln net.Listener) error {
 			_ = nc.Close()
 			return nil
 		}
-		s.conns[nc] = struct{}{}
+		if policy.Over(len(s.conns)+1, s.lim.MaxConnections) {
+			s.mu.Unlock()
+			metrics.ConnectionsRejected.Inc("limit")
+			metrics.LimitsHit.Inc("connections")
+			refuse(nc, mysql.ER_CON_COUNT_ERROR, CodeLimit+": resource limit exceeded: "+limitText["connections"])
+			continue
+		}
+		// Before the handshake: a locked-out source costs no hashing.
+		if s.auth.limiter.Blocked(authn.SourceKey(nc.RemoteAddr())) {
+			s.mu.Unlock()
+			metrics.ConnectionsRejected.Inc("lockout")
+			refuse(nc, mysql.ER_HOST_IS_BLOCKED, "hushsql: too many failed logins from this address, try again later")
+			continue
+		}
+		sess := &session{srv: s, stmts: map[*stmt.PreparedStmt]*Prepared{},
+			nc: &clientConn{Conn: nc, writeTimeout: time.Duration(s.lim.ClientWriteTimeout)}}
+		s.conns[nc] = sess
 		s.wg.Add(1)
 		s.mu.Unlock()
-		go s.handle(nc)
+		metrics.Connections.Inc()
+		go s.handle(nc, sess)
 	}
 }
 
-// Shutdown stops accepting, closes every client connection (which releases
-// its backend connection) and waits for the sessions to end.
+// Shutdown stops accepting and closes idle sessions at once. A session in
+// the middle of a command finishes it and is then closed; when ctx ends,
+// the rest are closed too (an open transaction is rolled back by MySQL).
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	s.closed = true
 	if s.ln != nil {
 		_ = s.ln.Close()
 	}
-	for nc := range s.conns {
-		_ = nc.Close()
+	for _, sess := range s.conns {
+		sess.drain()
 	}
 	s.mu.Unlock()
 	done := make(chan struct{})
@@ -115,15 +169,34 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
-		return ctx.Err()
 	}
+	s.mu.Lock()
+	for nc, sess := range s.conns {
+		_ = nc.Close()
+		// A command stuck on the backend ends with its connection.
+		sess.abort()
+	}
+	s.mu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+	}
+	return ctx.Err()
 }
 
-func (s *Server) handle(nc net.Conn) {
-	sess := &session{srv: s, stmts: map[*stmt.PreparedStmt]*Prepared{}}
+// Sessions is the number of open client connections.
+func (s *Server) Sessions() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.conns)
+}
+
+func (s *Server) handle(nc net.Conn, sess *session) {
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("wire: session panic: %v\n%s", r, debug.Stack())
+			metrics.Panics.Inc()
+			// The value of a panic can quote statement data: log its type only.
+			slog.Error("session panic", "type", fmt.Sprintf("%T", r), "stack", string(debug.Stack()))
 		}
 		_ = nc.Close()
 		sess.release()
@@ -132,12 +205,18 @@ func (s *Server) handle(nc net.Conn) {
 		s.mu.Unlock()
 		s.wg.Done()
 	}()
-	c, err := s.mysql.NewCustomizedConn(nc, &authHandler{sess: sess}, sess)
+	// One deadline for the whole handshake, TLS and login included.
+	_ = nc.SetReadDeadline(time.Now().Add(time.Duration(s.lim.HandshakeTimeout)))
+	c, err := s.mysql.NewCustomizedConn(sess.nc, &authHandler{sess: sess}, sess)
 	if err != nil {
 		return
 	}
 	for !c.Closed() && !sess.broken {
+		_ = nc.SetReadDeadline(time.Now().Add(time.Duration(s.lim.IdleTimeout)))
 		if err := c.HandleCommand(); err != nil {
+			return
+		}
+		if !sess.leaveCommand() {
 			return
 		}
 	}
@@ -148,11 +227,7 @@ type authHandler struct {
 }
 
 func (a *authHandler) GetCredential(username string) (server.Credential, bool, error) {
-	u, ok := a.sess.srv.pol.Users[username]
-	if !ok {
-		return server.Credential{}, false, nil
-	}
-	return server.Credential{Passwords: []string{u.Password}, AuthPluginName: mysql.AUTH_NATIVE_PASSWORD}, true, nil
+	return a.sess.srv.credential(username, a.sess.nc)
 }
 
 func (a *authHandler) OnAuthSuccess(c *server.Conn) error {
@@ -163,40 +238,51 @@ func (a *authHandler) OnAuthFailure(*server.Conn, error) {}
 
 type session struct {
 	srv    *Server
+	nc     *clientConn
 	conn   *server.Conn
 	be     *backend.Conn
 	eng    Engine
 	db     string
+	user   *policy.User // counted against the per-user limit while set
 	stmts  map[*stmt.PreparedStmt]*Prepared
 	broken bool
+
+	stMu     sync.Mutex
+	busy     bool
+	draining bool
 }
 
+// open runs after a successful login, and again after COM_CHANGE_USER.
 func (s *session) open(c *server.Conn) error {
-	s.conn = c
 	u := s.srv.pol.Users[c.GetUser()]
 	if u == nil {
 		return server.ErrAccessDenied
 	}
-	be, err := s.srv.pool.Acquire(s.db)
-	if err != nil {
-		if errors.Is(err, backend.ErrPoolExhausted) {
-			return mysql.NewDefaultError(mysql.ER_CON_COUNT_ERROR)
-		}
-		var me *mysql.MyError
-		if errors.As(err, &me) {
-			return me
-		}
-		return mysql.NewError(mysql.ER_UNKNOWN_ERROR, "hushsql: backend unavailable")
+	if s.conn != nil {
+		// COM_CHANGE_USER: nothing of the previous user's session survives.
+		s.stmts = map[*stmt.PreparedStmt]*Prepared{}
+		s.release()
+		s.eng = nil
+		s.db = ""
 	}
-	s.be = be
-	if err := s.setCollation(c.CollationID()); err != nil {
+	s.conn = c
+	if !s.srv.enter(u.Name) {
+		metrics.ConnectionsRejected.Inc("user_limit")
+		return conCountErr("user_connections")
+	}
+	s.user = u
+	if err := s.acquire(s.db); err != nil {
 		return err
 	}
-	eng, err := s.srv.newEngine(&Session{User: u.Name, Role: u.Role, ConnID: c.ConnectionID(), Backend: be})
+	if err := s.setup(); err != nil {
+		return err
+	}
+	eng, err := s.srv.newEngine(&Session{User: u.Name, Role: u.Role, ConnID: c.ConnectionID(), Backend: s.be})
 	if err != nil {
 		return err
 	}
 	s.eng = eng
+	metrics.Sessions.Inc(u.Role)
 	return nil
 }
 
@@ -204,7 +290,8 @@ var collationName = regexp.MustCompile(`^[a-z0-9_]+$`)
 
 func (s *session) setCollation(id uint16) error {
 	col, err := charset.GetCollationByID(int(id))
-	if len(s.srv.pol.Tables) > 0 && (err != nil || !sqlx.AllowedCharset(col.CharsetName)) {
+	// The deny list relies on the parser reading the bytes as MySQL does.
+	if err != nil || !sqlx.AllowedCharset(col.CharsetName) {
 		return mysql.NewError(mysql.ER_UNKNOWN_ERROR, "HSH004: character set not allowed")
 	}
 	if err != nil || !collationName.MatchString(col.Name) || !collationName.MatchString(col.CharsetName) {
@@ -218,10 +305,31 @@ func (s *session) setCollation(id uint16) error {
 	return nil
 }
 
+// closeBackend ends the backend connection and keeps the login.
+func (s *session) closeBackend() {
+	s.stMu.Lock()
+	be := s.be
+	s.be = nil
+	s.stMu.Unlock()
+	if be != nil {
+		be.Release()
+	}
+}
+
 func (s *session) release() {
+	s.closeBackend()
+	if s.user != nil {
+		s.srv.leave(s.user.Name)
+		s.user = nil
+	}
+}
+
+// abort closes the backend connection under a running command.
+func (s *session) abort() {
+	s.stMu.Lock()
+	defer s.stMu.Unlock()
 	if s.be != nil {
-		s.be.Release()
-		s.be = nil
+		s.be.Abort()
 	}
 }
 
@@ -230,17 +338,47 @@ func (s *session) release() {
 func (s *session) backendErr(err error) error {
 	var me *mysql.MyError
 	if errors.As(err, &me) {
+		if backend.IsTimeout(err) {
+			metrics.LimitsHit.Inc("statement_timeout")
+		}
 		return me
 	}
 	s.broken = true
+	if s.be != nil {
+		switch s.be.Limit() {
+		case backend.LimitTimeout:
+			// Before the socket closes: MySQL may let a statement finish
+			// and commit when it only sees its client gone.
+			if !s.srv.pool.Kill(s.be.GetConnectionID()) {
+				slog.Warn("statement over its deadline could not be killed on the backend", "user", s.userName())
+			}
+			return limitErr("statement_timeout")
+		case backend.LimitBytes:
+			return limitErr("result_bytes")
+		}
+	}
+	metrics.BackendErrors.Inc()
 	return mysql.NewError(mysql.ER_UNKNOWN_ERROR, "hushsql: backend connection lost")
 }
 
-func (s *session) begin() {
+func (s *session) userName() string {
+	if s.user == nil {
+		return ""
+	}
+	return s.user.Name
+}
+
+// begin starts a client command; it fails once the server is shutting down.
+func (s *session) begin() error {
+	if !s.enterCommand() {
+		return errDraining
+	}
 	if s.conn != nil {
 		s.conn.UnsetStatus(responseStatus)
 		s.conn.SetWarnings(0)
 	}
+	s.arm()
+	return nil
 }
 
 func (s *session) sync(r *mysql.Result) {
@@ -286,18 +424,29 @@ func resultWarnings(r *mysql.Result) uint16 {
 
 func (s *session) result(r *mysql.Result, err error) (*mysql.Result, error) {
 	if err != nil {
-		return nil, s.backendErr(err)
+		err = s.backendErr(err)
+		metrics.Statements.Inc(outcome(err))
+		return nil, err
 	}
+	metrics.Statements.Inc("ok")
 	s.sync(r)
 	return r, nil
 }
 
+var errAdminDB = mysql.NewError(mysql.ER_UNKNOWN_ERROR, sqlx.CodeAdmin+": administrative statement or system schema not permitted")
+
 func (s *session) UseDB(db string) error {
+	// Covers the handshake database and COM_INIT_DB, which are never parsed.
+	if sqlx.ReservedDatabase(db) {
+		return errAdminDB
+	}
 	if s.be == nil {
 		s.db = db
 		return nil
 	}
-	s.begin()
+	if err := s.begin(); err != nil {
+		return err
+	}
 	r, err := s.be.UseDBWithResult(db)
 	_, err = s.result(r, err)
 	if d, ok := s.eng.(interface{ DBChanged() }); ok && err == nil {
@@ -307,12 +456,23 @@ func (s *session) UseDB(db string) error {
 }
 
 func (s *session) HandleQuery(q string) (*mysql.Result, error) {
-	s.begin()
+	if err := s.begin(); err != nil {
+		return nil, err
+	}
+	// After the read: the packet limit is the one that applies before it.
+	if policy.Over(len(q), s.srv.lim.MaxQueryBytes) {
+		return s.result(nil, limitErr("query_bytes"))
+	}
 	return s.result(s.eng.Query(q))
 }
 
 func (s *session) HandleFieldList(table, wildcard string) ([]*mysql.Field, error) {
-	s.begin()
+	if err := s.begin(); err != nil {
+		return nil, err
+	}
+	if !sqlx.FieldListAllowed(table) {
+		return nil, errAdminDB
+	}
 	fs, err := s.eng.FieldList(table, wildcard)
 	if err != nil {
 		return nil, s.backendErr(err)
@@ -321,10 +481,21 @@ func (s *session) HandleFieldList(table, wildcard string) ([]*mysql.Field, error
 }
 
 func (s *session) HandleStmtPrepare(q string) (int, int, any, error) {
-	s.begin()
+	if err := s.begin(); err != nil {
+		return 0, 0, nil, err
+	}
+	if policy.Over(len(q), s.srv.lim.MaxQueryBytes) {
+		_, err := s.result(nil, limitErr("query_bytes"))
+		return 0, 0, nil, err
+	}
+	if policy.Over(len(s.stmts)+1, s.srv.lim.MaxPreparedStatements) {
+		_, err := s.result(nil, limitErr("prepared_statements"))
+		return 0, 0, nil, err
+	}
 	p, err := s.eng.Prepare(q)
 	if err != nil {
-		return 0, 0, nil, s.backendErr(err)
+		_, err = s.result(nil, err)
+		return 0, 0, nil, err
 	}
 	ps := &stmt.PreparedStmt{
 		Params:          p.Params,
@@ -337,7 +508,9 @@ func (s *session) HandleStmtPrepare(q string) (int, int, any, error) {
 }
 
 func (s *session) HandleStmtExecute(ctx any, _ string, args []any) (*mysql.Result, error) {
-	s.begin()
+	if err := s.begin(); err != nil {
+		return nil, err
+	}
 	ps, _ := ctx.(*stmt.PreparedStmt)
 	p := s.stmts[ps]
 	if p == nil {
@@ -360,6 +533,14 @@ func (s *session) HandleStmtClose(ctx any) error {
 }
 
 func (s *session) HandleOtherCommand(cmd byte, data []byte) error {
+	if cmd == mysql.COM_RESET_CONNECTION {
+		if err := s.begin(); err != nil {
+			return err
+		}
+		return s.reset()
+	}
+	// COM_STATISTICS, COM_DEBUG, COM_PROCESS_INFO, COM_PROCESS_KILL and the
+	// rest fall through to "unknown command": none reaches the backend.
 	if cmd == mysql.COM_SET_OPTION && len(data) >= 2 {
 		switch binary.LittleEndian.Uint16(data) {
 		case 1:

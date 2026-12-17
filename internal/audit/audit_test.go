@@ -174,7 +174,7 @@ func TestForgedLineWithWrongPrevHash(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "a.jsonl")
 	fill(t, p, 3)
 	// Valid self-hash but wrong prev_hash.
-	line, _ := render(record{TS: "2026-01-01T00:00:00Z", Entry: Entry{Role: "x", Columns: []string{}, Outcome: "revealed"}, PrevHash: Genesis})
+	line, _ := render(record{TS: "2026-01-01T00:00:00Z", Entry: Entry{Role: "x", Columns: []string{}, Outcome: "revealed"}, PrevHash: Genesis}, nil)
 	f, _ := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
 	f.Write(line)
 	f.Close()

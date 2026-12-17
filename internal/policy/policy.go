@@ -23,20 +23,42 @@ type Policy struct {
 	Shapes        Shapes
 	Audit         Audit
 	SMTP          SMTP
+	// Transport, authentication, limits and operability; see prod.go.
+	TLS      TLS
+	Insecure Insecure
+	Auth     Auth
+	Limits   Limits
+	Log      Log
+	Metrics  Metrics
+	Shutdown Shutdown
 }
 
 type Backend struct {
 	DSN string `yaml:"dsn"`
+	// AllowPrivilegedAccount skips the start-up refusal of a backend
+	// account with global or administrative privileges.
+	AllowPrivilegedAccount bool       `yaml:"allow_privileged_account"`
+	TLS                    BackendTLS `yaml:"tls"`
 }
 
 type Keys struct {
 	Provider string `yaml:"provider"`
 	Path     string `yaml:"path"`
+	// Key ring for master-key rotation; see keys.go.
+	Ring    KeyRing `yaml:"ring"`
+	Current KeyID   `yaml:"current"`
 }
 
 type SubjectTokens struct {
 	Alg       string `yaml:"alg"`
 	PublicKey string `yaml:"public_key"`
+	// Optional hardening; see hardening.go for defaults and validation.
+	PublicKeys  []string `yaml:"public_keys"`
+	RequireTbl  bool     `yaml:"require_tbl"`
+	Audience    string   `yaml:"audience"`
+	Issuer      string   `yaml:"issuer"`
+	MaxLifetime Duration `yaml:"max_lifetime"`
+	RevokedFile string   `yaml:"revoked_file"`
 }
 
 type Table struct {
@@ -56,12 +78,15 @@ type Role struct {
 	Name            string
 	Actions         []string
 	PlaintextBudget int
+	BudgetScope     string
 }
 
 type User struct {
 	Name     string
 	Password string `yaml:"password"`
-	Role     string `yaml:"role"`
+	// PasswordHash is an argon2id verifier from "hushsql passwd".
+	PasswordHash string `yaml:"password_hash"`
+	Role         string `yaml:"role"`
 }
 
 type Shapes struct {
@@ -70,7 +95,10 @@ type Shapes struct {
 }
 
 type Audit struct {
-	Path string `yaml:"path"`
+	Path      string `yaml:"path"`
+	Key       string `yaml:"key"`
+	Sync      string `yaml:"sync"`
+	OnFailure string `yaml:"on_failure"`
 }
 
 type SMTP struct {
@@ -112,6 +140,13 @@ type rawPolicy struct {
 	Shapes        Shapes              `yaml:"shapes"`
 	Audit         Audit               `yaml:"audit"`
 	SMTP          SMTP                `yaml:"smtp"`
+	TLS           TLS                 `yaml:"tls"`
+	Insecure      Insecure            `yaml:"insecure"`
+	Auth          Auth                `yaml:"auth"`
+	Limits        Limits              `yaml:"limits"`
+	Log           Log                 `yaml:"log"`
+	Metrics       Metrics             `yaml:"metrics"`
+	Shutdown      Shutdown            `yaml:"shutdown"`
 }
 
 type rawTable struct {
@@ -122,6 +157,7 @@ type rawTable struct {
 type rawRole struct {
 	Actions         []string  `yaml:"actions"`
 	PlaintextBudget yaml.Node `yaml:"plaintext_budget"`
+	BudgetScope     string    `yaml:"budget_scope"`
 }
 
 func Load(path string) (*Policy, error) {
@@ -206,6 +242,13 @@ func build(raw *rawPolicy) (*Policy, error) {
 		Shapes:        raw.Shapes,
 		Audit:         raw.Audit,
 		SMTP:          raw.SMTP,
+		TLS:           raw.TLS,
+		Insecure:      raw.Insecure,
+		Auth:          raw.Auth,
+		Limits:        raw.Limits,
+		Log:           raw.Log,
+		Metrics:       raw.Metrics,
+		Shutdown:      raw.Shutdown,
 	}
 	if p.Listen == "" {
 		p.Listen = ":3306"
@@ -219,6 +262,9 @@ func build(raw *rawPolicy) (*Policy, error) {
 	if p.Keys.Provider != "file" {
 		return nil, fmt.Errorf("policy: keys.provider %q is not supported", p.Keys.Provider)
 	}
+	if err := p.keyRing(); err != nil {
+		return nil, err
+	}
 	if p.SubjectTokens.Alg == "" {
 		p.SubjectTokens.Alg = "EdDSA"
 	}
@@ -231,6 +277,12 @@ func build(raw *rawPolicy) (*Policy, error) {
 	case ShapesLearn, ShapesEnforce:
 	default:
 		return nil, fmt.Errorf("policy: shapes.mode %q is not learn or enforce", p.Shapes.Mode)
+	}
+	if err := p.hardening(); err != nil {
+		return nil, err
+	}
+	if err := p.prod(); err != nil {
+		return nil, err
 	}
 	if p.SMTP.Templates == nil {
 		p.SMTP.Templates = map[string]*Template{}
@@ -266,6 +318,9 @@ func build(raw *rawPolicy) (*Policy, error) {
 			return nil, fmt.Errorf("policy: role %q: %w", name, err)
 		}
 		r.PlaintextBudget = b
+		if r.BudgetScope, err = budgetScope(rr.BudgetScope); err != nil {
+			return nil, fmt.Errorf("policy: role %q: %w", name, err)
+		}
 		p.Roles[name] = r
 	}
 
@@ -273,14 +328,14 @@ func build(raw *rawPolicy) (*Policy, error) {
 		if name == "" {
 			return nil, errors.New("policy: user with empty name")
 		}
-		if u.Password == "" {
-			return nil, fmt.Errorf("policy: user %q has no password", name)
+		u := u
+		u.Name = name
+		if err := u.credentials(); err != nil {
+			return nil, err
 		}
 		if _, ok := p.Roles[u.Role]; !ok {
 			return nil, fmt.Errorf("policy: user %q: unknown role %q", name, u.Role)
 		}
-		u := u
-		u.Name = name
 		p.Users[name] = &u
 	}
 	return p, nil

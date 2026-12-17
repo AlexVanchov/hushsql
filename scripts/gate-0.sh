@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# The server container runs as the invoking user so it can read the mode-600 key files.
+export HUSH_UID="${HUSH_UID:-$(id -u)}" HUSH_GID="${HUSH_GID:-$(id -g)}"
 C="docker compose -f deploy/docker-compose.yml"
 $C --profile test down -v --remove-orphans >/dev/null 2>&1 || true
 scripts/gen-keys.sh

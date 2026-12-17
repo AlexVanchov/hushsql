@@ -24,6 +24,8 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/AlexVanchov/hushsql/internal/testkit"
 )
 
 const (
@@ -41,7 +43,7 @@ func env(k, d string) string {
 
 func dsnFor(user, pass string) string {
 	return fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?interpolateParams=false&maxAllowedPacket=0",
-		user, pass, env("HUSH_HOST", "hushsql"), env("HUSH_PORT", "3306"), env("HUSH_DB", "hushtest"))
+		user, pass, env("HUSH_HOST", "hushsql"), env("HUSH_PORT", "3306"), env("HUSH_DB", "hushtest")) + testkit.DSNParam()
 }
 
 func rawDSN() string {
@@ -458,7 +460,7 @@ func withSess(user, pass string, fn func(s *sess) error) error {
 	return fn(s)
 }
 
-func app(fn func(s *sess) error) error { return withSess("app", "app-pass", fn) }
+func app(fn func(s *sess) error) error { return withSess("app", "app-test-password", fn) }
 
 func ownEmail(s *sess, id int) (*result, error) {
 	return s.text(fmt.Sprintf("SELECT email FROM customers WHERE id = %d", id))
@@ -812,7 +814,7 @@ func registerMain() {
 	})
 
 	add("budget_plain_role_zero_always_masks", func() error {
-		return withSess("plain", "plain-pass", func(s *sess) error {
+		return withSess("plain", "plain-test-password", func(s *sess) error {
 			if err := s.setText(tokFor(3101)); err != nil {
 				return err
 			}
@@ -902,7 +904,7 @@ func registerMain() {
 // budgetLowOnce returns done=false only when allowLeftover and the very first read was already masked.
 func budgetLowOnce(allowLeftover bool) (bool, error) {
 	done := true
-	err := withSess("low", "low-pass", func(s *sess) error {
+	err := withSess("low", "low-test-password", func(s *sess) error {
 		if err := s.setText(tokFor(3105)); err != nil {
 			return err
 		}
@@ -948,7 +950,7 @@ type vulnResp struct {
 
 // vuln starts the vulnerable endpoint; its handler concatenates user input into SQL.
 func vuln() (*httptest.Server, *sql.DB) {
-	vdb := open(dsnFor("app", "app-pass"))
+	vdb := open(dsnFor("app", "app-test-password"))
 	vdb.SetMaxOpenConns(2)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		x := req.URL.Query().Get("name")

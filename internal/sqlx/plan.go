@@ -1,5 +1,6 @@
 // Package sqlx parses, classifies and rewrites client SQL for protected
-// tables (DECISIONS D10, D20–D35). It performs no I/O.
+// tables (DECISIONS D10, D20–D35) and applies the administrative deny list
+// to every statement. It performs no I/O.
 package sqlx
 
 import "strings"
@@ -167,6 +168,9 @@ type Arg struct {
 	Kind  ArgKind
 	Col   *Sensitive
 	Value Value
+	// KeyID selects the key of an ArgBidx lookup under a key ring; 0 is
+	// the current key.
+	KeyID uint32
 	// Subject is the subject source of an ArgCipher; nil means the row
 	// subject known only at execution (auto-increment id, UPDATE row).
 	Subject *Value

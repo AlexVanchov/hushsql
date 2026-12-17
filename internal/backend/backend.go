@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"crypto/tls"
 	"errors"
 	"strings"
 	"sync"
@@ -18,6 +19,11 @@ type Config struct {
 	User     string
 	Password string
 	MaxConns int
+	// TLS is the client configuration for the backend connection; nil
+	// means plaintext. See guard.go for the timeouts.
+	TLS            *tls.Config
+	ConnectTimeout time.Duration
+	WriteTimeout   time.Duration
 }
 
 func ParseDSN(dsn string) (Config, error) {
@@ -62,11 +68,18 @@ func NewPool(cfg Config) *Pool {
 
 type Conn struct {
 	*client.Conn
-	pool *Pool
-	once sync.Once
+	pool  *Pool
+	guard *guard
+	once  sync.Once
 }
 
 func (p *Pool) Acquire(db string) (*Conn, error) {
+	return p.AcquireWith(db, 0)
+}
+
+// AcquireWith opens a connection that also sets the given optional client
+// capability flags (for example CLIENT_FOUND_ROWS).
+func (p *Pool) AcquireWith(db string, caps uint32) (*Conn, error) {
 	p.mu.Lock()
 	if p.used >= p.cfg.MaxConns {
 		p.mu.Unlock()
@@ -75,7 +88,7 @@ func (p *Pool) Acquire(db string) (*Conn, error) {
 	p.used++
 	p.mu.Unlock()
 
-	c, err := client.ConnectWithTimeout(p.cfg.Addr, p.cfg.User, p.cfg.Password, db, 10*time.Second)
+	c, g, err := p.cfg.connect(db, caps)
 	if err != nil {
 		p.free()
 		return nil, err
@@ -85,7 +98,8 @@ func (p *Pool) Acquire(db string) (*Conn, error) {
 		p.free()
 		return nil, err
 	}
-	return &Conn{Conn: c, pool: p}, nil
+	g.arm(time.Time{}, -1)
+	return &Conn{Conn: c, pool: p, guard: g}, nil
 }
 
 func (p *Pool) free() {

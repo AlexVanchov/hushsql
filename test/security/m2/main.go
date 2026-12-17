@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+
+	"github.com/AlexVanchov/hushsql/internal/testkit"
 )
 
 const nullTok = "<NULL>"
@@ -40,8 +42,8 @@ func open(dsn string) *sql.DB {
 
 func proxyDSN() string {
 	return fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?interpolateParams=false&maxAllowedPacket=0",
-		env("HUSH_USER", "app"), env("HUSH_PASSWORD", "app-pass"),
-		env("HUSH_HOST", "hushsql"), env("HUSH_PORT", "3306"), env("HUSH_DB", "hushtest"))
+		env("HUSH_USER", "app"), env("HUSH_PASSWORD", "app-test-password"),
+		env("HUSH_HOST", "hushsql"), env("HUSH_PORT", "3306"), env("HUSH_DB", "hushtest")) + testkit.DSNParam()
 }
 
 func rawDSN() string {

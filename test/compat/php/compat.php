@@ -27,14 +27,43 @@ function ensure(bool $ok, string $msg): void
 
 $dsn = sprintf('mysql:host=%s;port=%s;dbname=%s;charset=utf8mb4', env('HUSH_HOST', 'hushsql'), env('HUSH_PORT', '3306'), env('HUSH_DB', 'hushtest'));
 $pdo = null;
-check('connect', function () use (&$pdo, $dsn) {
-    $pdo = new PDO($dsn, env('HUSH_USER', 'app'), env('HUSH_PASSWORD', 'app-pass'), [
-        PDO::ATTR_EMULATE_PREPARES => false,
-        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-        PDO::ATTR_STRINGIFY_FETCHES => false,
-    ]);
+$base = [
+    PDO::ATTR_EMULATE_PREPARES => false,
+    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    PDO::ATTR_STRINGIFY_FETCHES => false,
+];
+// TLS with the server certificate verified against the test CA (chain and host name).
+$tls = fn (string $ca): array => [PDO::MYSQL_ATTR_SSL_CA => $ca, PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => true];
+$ca = env('HUSH_TLS_CA', '');
+$connect = fn (string $dsn, array $extra): PDO => new PDO($dsn, env('HUSH_USER', 'app'), env('HUSH_PASSWORD', 'app-test-password'), $base + $extra);
+check('connect', function () use (&$pdo, $dsn, $connect, $tls, $ca) {
+    $pdo = $connect($dsn, $ca === '' ? [] : $tls($ca));
 });
+
+if ($ca !== '') {
+    $refused = function (string $what, callable $fn): void {
+        try {
+            $fn();
+        } catch (PDOException $e) {
+            return;
+        }
+        throw new RuntimeException($what . ' was accepted');
+    };
+    check('tls_plaintext_refused', function () use ($refused, $connect, $dsn) {
+        $refused('a connection without TLS', fn () => $connect($dsn, []));
+    });
+    check('tls_wrong_ca_refused', function () use ($refused, $connect, $dsn, $tls) {
+        $refused('a certificate from another CA', fn () => $connect($dsn, $tls(env('HUSH_TLS_WRONG_CA', '/run/secrets/wrong-ca.pem'))));
+    });
+    check('tls_wrong_host_name_refused', function () use ($refused, $connect, $tls, $ca) {
+        // The certificate names the host, not its address.
+        $ip = gethostbyname(env('HUSH_HOST', 'hushsql'));
+        ensure(filter_var($ip, FILTER_VALIDATE_IP) !== false, 'could not resolve the server');
+        $byAddress = sprintf('mysql:host=%s;port=%s;dbname=%s;charset=utf8mb4', $ip, env('HUSH_PORT', '3306'), env('HUSH_DB', 'hushtest'));
+        $refused('a certificate for another name', fn () => $connect($byAddress, $tls($ca)));
+    });
+}
 
 check('create', function () use ($pdo) {
     $pdo->exec('DROP TABLE IF EXISTS cp_items');

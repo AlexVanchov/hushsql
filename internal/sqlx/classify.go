@@ -74,6 +74,9 @@ func Classify(sql string, pol *policy.Policy, schema SchemaFunc) (plan *Plan, er
 		}
 		return nil, err
 	}
+	if r := adminCheck(stmts[0]); r != nil {
+		return rejectPlan(r), nil
+	}
 	return plan, nil
 }
 

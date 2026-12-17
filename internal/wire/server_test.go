@@ -24,6 +24,8 @@ type fakeBackend struct {
 	mu      sync.Mutex
 	queries []string
 	dbs     []string
+	caps    []uint32 // client capability flags of each backend login
+	stop    func()
 }
 
 func (f *fakeBackend) log(q string) {
@@ -39,8 +41,17 @@ func startFake(t *testing.T) *fakeBackend {
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 	f := &fakeBackend{addr: ln.Addr().String()}
+	var conns sync.Map
+	f.stop = func() {
+		_ = ln.Close()
+		conns.Range(func(k, _ any) bool {
+			_ = k.(net.Conn).Close()
+			return true
+		})
+	}
 	srv := server.NewServer("8.4.0", mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, nil)
 	_ = srv.SetInitialStatus(mysql.SERVER_STATUS_AUTOCOMMIT)
+	_ = srv.SetCapability(mysql.CLIENT_FOUND_ROWS)
 	go func() {
 		for {
 			nc, err := ln.Accept()
@@ -48,6 +59,7 @@ func startFake(t *testing.T) *fakeBackend {
 				return
 			}
 			f.dials.Add(1)
+			conns.Store(nc, true)
 			go func() {
 				h := &fakeHandler{f: f}
 				ah := server.NewInMemoryAuthenticationHandler(mysql.AUTH_NATIVE_PASSWORD)
@@ -57,6 +69,9 @@ func startFake(t *testing.T) *fakeBackend {
 					return
 				}
 				h.c = c
+				f.mu.Lock()
+				f.caps = append(f.caps, c.Capability())
+				f.mu.Unlock()
 				for c.HandleCommand() == nil {
 				}
 			}()
@@ -88,7 +103,33 @@ func (h *fakeHandler) HandleQuery(q string) (*mysql.Result, error) {
 		h.c.SetInTransaction()
 	case q == "COMMIT":
 		h.c.ClearInTransaction()
-	case q == "DUP":
+	case strings.HasPrefix(q, "SELECT SLEEP"):
+		time.Sleep(3 * time.Second)
+	case q == "SELECT DATABASE()":
+		h.f.mu.Lock()
+		var db any
+		if n := len(h.f.dbs); n > 0 {
+			db = h.f.dbs[n-1]
+		}
+		h.f.mu.Unlock()
+		rs, err := mysql.BuildSimpleResultset([]string{"DATABASE()"}, [][]any{{db}}, false)
+		if err != nil {
+			return nil, err
+		}
+		return mysql.NewResult(rs), nil
+	case q == "SELECT BIG":
+		rows := make([][]any, 200)
+		for i := range rows {
+			rows[i] = []any{strings.Repeat("x", 1000)}
+		}
+		rs, err := mysql.BuildSimpleResultset([]string{"big"}, rows, false)
+		if err != nil {
+			return nil, err
+		}
+		return mysql.NewResult(rs), nil
+	case strings.HasPrefix(q, "UPDATE info"):
+		return &mysql.Result{AffectedRows: 1, StatusMessage: "Rows matched: 1  Changed: 0  Warnings: 0"}, nil
+	case q == "DELETE FROM dup":
 		return nil, mysql.NewError(mysql.ER_DUP_ENTRY, "Duplicate entry '1' for key 'PRIMARY'")
 	case strings.HasPrefix(q, "SELECT"):
 		rs, err := mysql.BuildSimpleResultset([]string{"a", "b"}, [][]any{{int64(1), nil}, {int64(2), "x"}}, false)
@@ -265,11 +306,11 @@ func TestTextRelay(t *testing.T) {
 		if _, err := c.Execute("COMMIT"); err != nil || c.IsInTransaction() {
 			t.Fatalf("commit: %v", err)
 		}
-		r, err = c.Execute("INSERT x")
+		r, err = c.Execute("INSERT INTO t VALUES (1)")
 		if err != nil || r.AffectedRows != 2 || r.InsertId != 41 || r.Warnings != 1 {
 			t.Fatalf("insert: %v %+v", err, r)
 		}
-		_, err = c.Execute("DUP")
+		_, err = c.Execute("DELETE FROM dup")
 		var me *mysql.MyError
 		if !errors.As(err, &me) || me.Code != mysql.ER_DUP_ENTRY || me.State != "23000" || !strings.Contains(me.Message, "Duplicate entry") {
 			t.Fatalf("dup: %v", err)

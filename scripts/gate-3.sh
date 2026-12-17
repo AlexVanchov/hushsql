@@ -2,6 +2,8 @@
 # Gate 3: presence tokens, budgets, shapes, audit. Assumes gate 2 ran (stack up, learn mode).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# The server container runs as the invoking user so it can read the mode-600 key files.
+export HUSH_UID="${HUSH_UID:-$(id -u)}" HUSH_GID="${HUSH_GID:-$(id -g)}"
 C="docker compose -f deploy/docker-compose.yml"
 ROOT_PW=hush-test-root
 AUDIT=/var/lib/hushsql/audit.jsonl
@@ -36,26 +38,33 @@ for f in "$AUDIT" "$AUDIT_ENF"; do
 done
 echo "audit verify: $AUDIT, $AUDIT_ENF ok"
 
-$C exec -T hushsql sh -c '
+# The server image has no shell: build the tampered copy on the data volume from the tool container.
+TAMPERED=/var/lib/hushsql/audit-tampered.jsonl
+DT="$C --profile test run --rm --no-deps -T datatool"
+$DT '
   set -e
-  f='"$AUDIT"'; t=/tmp/audit-tampered.jsonl
+  f='"$AUDIT"'; t='"$TAMPERED"'
   n=$(wc -l < "$f"); [ "$n" -ge 3 ]
   mid=$((n / 2 + 1))
-  cp "$f" "$t"
-  sed -i "${mid}s/\"outcome\":\"./\"outcome\":\"X/" "$t"
-  ! cmp -s "$f" "$t"
-  if hushsql audit verify "$t" >/dev/null 2>&1; then rm -f "$t"; exit 3; fi
-  rm -f "$t"' || fail "tampered audit copy still verifies (or could not be built)"
+  sed "${mid}s/\"outcome\":\"./\"outcome\":\"X/" "$f" > "$t"
+  [ "$(sha256sum < "$f")" != "$(sha256sum < "$t")" ]' || fail "could not build a tampered audit copy"
+rc=0; $C exec -T hushsql hushsql audit verify "$TAMPERED" >/dev/null 2>&1 || rc=$?
+$DT "rm -f $TAMPERED" || fail "remove tampered audit copy"
+[ "$rc" -ne 0 ] || fail "tampered audit copy still verifies"
 echo "audit verify: edited middle line rejected"
 
 # --- byte search for the M3 plaintexts: audit logs, shape registry, backing store ---
 list=$($C --profile test run --rm --no-deps -T security-m3 -markers 2>/dev/null | tr -d '\r' | awk 'NF') || fail "marker list"
 [ -n "$list" ] || fail "marker list is empty"
-printf '%s\n' "$list" | $C exec -T hushsql sh -c "cat > $MARKERS"
-$C exec -T hushsql grep -aq '"table":"customers"' "$AUDIT" || fail "byte search control (audit log has no customers entries)"
-rc=0; $C exec -T hushsql grep -aFiq -f "$MARKERS" "$AUDIT" "$AUDIT_ENF" /var/lib/hushsql/shapes.json || rc=$?
-$C exec -T hushsql rm -f "$MARKERS"
-[ "$rc" -eq 1 ] || fail "marker plaintext in audit logs or shape registry (grep rc=$rc)"
+# Exit codes of the search: 10 control missing, 20 + grep's code otherwise (21 is clean).
+rc=0
+printf '%s\n' "$list" | $DT '
+  cat > '"$MARKERS"'
+  grep -aq "\"table\":\"customers\"" '"$AUDIT"' || exit 10
+  rc=0; grep -aFiq -f '"$MARKERS"' '"$AUDIT"' '"$AUDIT_ENF"' /var/lib/hushsql/shapes.json || rc=$?
+  exit $((20 + rc))' || rc=$?
+[ "$rc" -ne 10 ] || fail "byte search control (audit log has no customers entries)"
+[ "$rc" -eq 21 ] || fail "marker plaintext in audit logs or shape registry (search rc=$rc)"
 echo "byte search: audit logs and shape registry clean"
 
 printf '%s\n' "$list" | $C exec -T mysql sh -c "cat > $MARKERS"

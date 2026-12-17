@@ -2,6 +2,8 @@
 # Gate 2: sensitive columns. Assumes gate 1 ran (stack up). Black-box tests + byte search of the backing MySQL.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# The server container runs as the invoking user so it can read the mode-600 key files.
+export HUSH_UID="${HUSH_UID:-$(id -u)}" HUSH_GID="${HUSH_GID:-$(id -g)}"
 C="docker compose -f deploy/docker-compose.yml"
 ROOT_PW=hush-test-root
 MARKERS=/tmp/hush-markers.txt

@@ -7,6 +7,7 @@ import (
 	"github.com/go-mysql-org/go-mysql/mysql"
 
 	"github.com/AlexVanchov/hushsql/internal/backend"
+	"github.com/AlexVanchov/hushsql/internal/sqlx"
 )
 
 // Prepared describes a statement as the client sees it. ParamFields and
@@ -38,15 +39,31 @@ type Session struct {
 
 type EngineFactory func(s *Session) (Engine, error)
 
+// PassThrough forwards statements unchanged once the deny list accepts them.
 func PassThrough(s *Session) (Engine, error) {
-	return &passThrough{be: s.Backend.Conn}, nil
+	return &passThrough{be: s.Backend.Conn, guard: true}, nil
 }
 
 type passThrough struct {
 	be *client.Conn
+	// guard is off only for statements the caller has already classified.
+	guard bool
+}
+
+func (p *passThrough) check(sql string) error {
+	if !p.guard {
+		return nil
+	}
+	if r := sqlx.Guard(sql); r != nil {
+		return hshErr(r)
+	}
+	return nil
 }
 
 func (p *passThrough) Query(sql string) (*mysql.Result, error) {
+	if err := p.check(sql); err != nil {
+		return nil, err
+	}
 	return p.be.Execute(sql)
 }
 
@@ -55,6 +72,9 @@ func (p *passThrough) FieldList(table, wildcard string) ([]*mysql.Field, error) 
 }
 
 func (p *passThrough) Prepare(sql string) (*Prepared, error) {
+	if err := p.check(sql); err != nil {
+		return nil, err
+	}
 	st, err := p.be.Prepare(sql)
 	if err != nil {
 		return nil, err

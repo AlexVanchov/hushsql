@@ -168,7 +168,7 @@ SELECT SEND_MAIL(email, 'welcome', '{"name":"Ada"}') FROM customers WHERE id = 1
 
 <section>
   <h2>What has been tested</h2>
-  <p>The repository ships its test gates. <code>make gate-4</code> builds everything, starts MySQL 8.4 and the proxy in Docker from an empty volume, and runs all of the following:</p>
+  <p>The repository ships its test gates. <code>make gate-5</code> builds everything, starts MySQL 8.4 and the proxy in Docker from an empty volume, and runs all of the following:</p>
   <div class="tablewrap">
   <table>
     <thead><tr><th>Area</th><th>Checks</th><th>What they cover</th></tr></thead>
@@ -178,6 +178,7 @@ SELECT SEND_MAIL(email, 'welcome', '{"name":"Ada"}') FROM customers WHERE id = 1
       <tr><td>Tokens, budgets, shapes, audit</td><td class="n">46</td><td>Only the token's own row is revealed; expired and forged tokens reveal nothing; enforce mode blocks injection; an edited audit line fails verification</td></tr>
       <tr><td>Actions</td><td class="n">21</td><td><code>SEND_MAIL</code> reaches the right recipient while the sending role's direct reads stay masked</td></tr>
       <tr><td>Bypass probes</td><td class="n">411</td><td>Black-box attempts to get plaintext, blind indexes or tokens out through the proxy</td></tr>
+      <tr><td>Hardened deployment</td><td class="n">15</td><td>Least-privilege backend account, refused administrative statements and system schemas, start-up checks, non-root read-only container</td></tr>
     </tbody>
   </table>
   </div>
@@ -187,7 +188,7 @@ SELECT SEND_MAIL(email, 'welcome', '{"name":"Ada"}') FROM customers WHERE id = 1
 <section>
   <h2>Limits you should know first</h2>
   <ul>
-    <li><strong>Backend account privileges.</strong> Clients act with the proxy's backend MySQL account, which is root in the bundled test setup. A client can turn on MySQL's general log and read other sessions' ciphertexts and blind indexes there. No plaintext is reachable that way, but a deployment would need a least-privilege backend account. This is the most important open gap.</li>
+    <li><strong>One shared backend account.</strong> All proxy sessions use the same MySQL account. The bundled setup gives it schema-level privileges only, the proxy refuses to start with a more privileged one, and administrative statements and system schemas are rejected (<code>HSH007</code>). Sessions can still notice each other through named locks, lock waits, global status counters and table statistics, and the deny list depends on the SQL parser reading a statement the way MySQL does.</li>
     <li><strong>The blind index leaks equality.</strong> Anyone who can read the backing table sees which rows share a value and how often. Any proxy role can test whether a guessed value exists.</li>
     <li><strong>Masks show part of the value</strong>, such as the email domain or the last four digits. Timing and result sizes are not hidden.</li>
     <li><strong>Not built yet:</strong> TLS, key rotation, token revocation, resource quotas and a keyed audit chain.</li>
@@ -201,7 +202,7 @@ SELECT SEND_MAIL(email, 'welcome', '{"name":"Ada"}') FROM customers WHERE id = 1
   <p>You need Docker with Compose, openssl and Go 1.26. Nothing is published on host ports.</p>
 <pre>git clone https://github.com/AlexVanchov/hushsql
 cd hushsql
-make gate-4     <span class="c"># build, start the stack, run every gate</span>
+make gate-5     <span class="c"># build, start the stack, run every gate</span>
 make up         <span class="c"># or only start MySQL and the proxy</span>
 make down       <span class="c"># remove containers and volumes</span></pre>
   <p>The code was written in one autonomous AI agent run against a written spec, which is in the repository as <a href="https://github.com/AlexVanchov/hushsql/blob/main/SPEC.md">SPEC.md</a> together with the <a href="https://github.com/AlexVanchov/hushsql/blob/main/DECISIONS.md">design decisions</a>.</p>

@@ -17,3 +17,6 @@ shapes.json
 /test/compat/laravel/app/
 node_modules/
 vendor/
+
+# generated test key material
+/deploy/secrets/

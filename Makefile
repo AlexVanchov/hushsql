@@ -8,7 +8,11 @@ export HUSH_GID ?= $(shell id -g)
 
 COMPOSE := docker compose -f deploy/docker-compose.yml
 
-.PHONY: build unit up down gate-0 gate-1 gate-2 gate-3 gate-4 gate-5
+# Stamped into the binary: "hushsql version".
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT ?= $(shell git rev-parse HEAD 2>/dev/null)
+
+.PHONY: build unit up down image gate-0 gate-1 gate-2 gate-3 gate-4 gate-5 gate-6
 
 build:
 	go build ./...
@@ -22,6 +26,10 @@ up:
 
 down:
 	$(COMPOSE) down -v
+
+# The server image as a release builds it: non-root uid 65532, static binary, nothing else.
+image:
+	docker build -f deploy/Dockerfile --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) -t hushsql:$(VERSION) .
 
 gate-0:
 	scripts/gate-0.sh
@@ -40,3 +48,6 @@ gate-4: gate-3
 
 gate-5: gate-4
 	scripts/gate-5.sh
+
+gate-6: gate-5
+	scripts/gate-6.sh

@@ -1,0 +1,10 @@
+# Key material and local state never enter a build context.
+.git
+deploy/secrets
+deploy/production/secrets
+deploy/production/.env
+**/*.key
+**/*.pem
+**/.env
+node_modules
+vendor

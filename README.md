@@ -20,7 +20,7 @@ MySQL 8 and keeps the columns you mark sensitive protected:
 
 Needs Docker with Compose and BuildKit, openssl and Go 1.26.
 
-    make gate-5          # runs gates 0-5: builds, starts the stack, tests, prints GATE 5 PASS
+    make gate-6          # runs gates 0-6: builds, starts the stack, tests, prints GATE 6 PASS
     make up              # or just start the stack (keys are generated in deploy/secrets/)
     make down            # stop and remove containers and volumes
 
@@ -91,7 +91,7 @@ The server refuses to start when:
 - TLS to the backend is configured and cannot be established (no TLS offered, certificate from another CA or for another name);
 - a key file (master key, token public key, audit key, TLS key, CA files) is accessible by group or others, or the TLS certificate and key do not load.
 
-`hushsql check -config <path>` runs the policy, key-file and certificate checks without connecting to MySQL. `hushsql healthcheck` passes when the listener answers with a MySQL handshake.
+`hushsql check -config <path>` runs the policy, key-file and certificate checks without connecting to MySQL; it also loads the audit key and refuses one that equals a master key. `hushsql version` prints the version and commit a binary was built from. `hushsql healthcheck` passes when the listener answers with a MySQL handshake.
 
 ## What leaks by design
 
@@ -113,6 +113,7 @@ The code was written in one autonomous AI agent run against `SPEC.md`, with the 
 - `DECISIONS.md`: design choices, one line each
 - `REPORT.md`: test results, known gaps and leaks by design
 - `REVIEW-NOTES.md`: findings of the final security review
+- `deploy/production/`: compose file, policy template, backend account and systemd unit for operators (validated statically by gate 6, never started by it)
 
 ## License
 

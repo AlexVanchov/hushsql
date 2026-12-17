@@ -7,6 +7,7 @@ export HUSH_UID="${HUSH_UID:-$(id -u)}" HUSH_GID="${HUSH_GID:-$(id -g)}"
 C="docker compose -f deploy/docker-compose.yml"
 ROOT_PW=hush-test-root
 AUDIT=/var/lib/hushsql/audit.jsonl
+AUDIT_KEY=/etc/hushsql/secrets/audit.key
 MARKERS=/tmp/hush-m4-markers.txt
 
 fail() { echo "GATE 4 FAIL ($1)"; exit 1; }
@@ -23,7 +24,7 @@ if [ "$rc" -ne 0 ]; then
 fi
 echo "security-m4: $(echo "$out" | grep -c '^PASS ') passed"
 
-$C exec -T hushsql hushsql audit verify "$AUDIT" >/dev/null || fail "audit verify"
+$C exec -T hushsql hushsql audit verify -key "$AUDIT_KEY" "$AUDIT" >/dev/null || fail "audit verify"
 echo "audit verify: ok"
 
 list=$($C --profile test run --rm --no-deps -T security-m4 -markers 2>/dev/null | tr -d '\r' | awk 'NF') || fail "marker list"
@@ -55,7 +56,7 @@ run_review learn
 $C --profile test up -d --force-recreate --no-deps --wait hushsql-enforce >/dev/null 2>&1 || fail "start hushsql-enforce"
 run_review enforce -e HUSH_HOST=hushsql-enforce
 for f in "$AUDIT" /var/lib/hushsql/audit-enforce.jsonl; do
-  $C exec -T hushsql hushsql audit verify "$f" >/dev/null || fail "audit verify $f after review"
+  $C exec -T hushsql hushsql audit verify -key "$AUDIT_KEY" "$f" >/dev/null || fail "audit verify $f after review"
 done
 echo "audit verify after review: ok"
 

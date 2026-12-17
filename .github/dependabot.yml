@@ -1,0 +1,28 @@
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      # Pinned: newer commits of the parser need a newer Go (see REPORT.md).
+      - dependency-name: github.com/pingcap/tidb/pkg/parser
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directories:
+      - /deploy
+      - /test/compat/go
+      - /test/compat/php
+      - /test/compat/node
+      - /test/compat/laravel
+      - /test/security/m2
+      - /test/security/m3
+      - /test/security/m4
+      - /test/security/review
+      - /test/security/prod
+      - /test/security/rotate
+    schedule:
+      interval: weekly

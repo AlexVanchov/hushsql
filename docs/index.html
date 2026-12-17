@@ -168,7 +168,7 @@ SELECT SEND_MAIL(email, 'welcome', '{"name":"Ada"}') FROM customers WHERE id = 1
 
 <section>
   <h2>What has been tested</h2>
-  <p>The repository ships its test gates. <code>make gate-5</code> builds everything, starts MySQL 8.4 and the proxy in Docker from an empty volume, and runs all of the following:</p>
+  <p>The repository ships its test gates. <code>make gate-6</code> builds everything, starts MySQL 8.4 and the proxy in Docker from an empty volume, and runs all of the following:</p>
   <div class="tablewrap">
   <table>
     <thead><tr><th>Area</th><th>Checks</th><th>What they cover</th></tr></thead>
@@ -202,7 +202,7 @@ SELECT SEND_MAIL(email, 'welcome', '{"name":"Ada"}') FROM customers WHERE id = 1
   <p>You need Docker with Compose, openssl and Go 1.26. Nothing is published on host ports.</p>
 <pre>git clone https://github.com/AlexVanchov/hushsql
 cd hushsql
-make gate-5     <span class="c"># build, start the stack, run every gate</span>
+make gate-6     <span class="c"># build, start the stack, run every gate</span>
 make up         <span class="c"># or only start MySQL and the proxy</span>
 make down       <span class="c"># remove containers and volumes</span></pre>
   <p>The code was written in one autonomous AI agent run against a written spec, which is in the repository as <a href="https://github.com/AlexVanchov/hushsql/blob/main/SPEC.md">SPEC.md</a> together with the <a href="https://github.com/AlexVanchov/hushsql/blob/main/DECISIONS.md">design decisions</a>.</p>

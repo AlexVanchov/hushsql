@@ -6,3 +6,6 @@ CREATE USER 'hushproxy'@'%' IDENTIFIED BY 'hushproxy-test-backend' REQUIRE SSL;
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES ON `hushtest`.* TO 'hushproxy'@'%';
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES ON `hushreview`.* TO 'hushproxy'@'%';
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES ON `hushlaravel`.* TO 'hushproxy'@'%';
+-- Gate 6 (key rotation) works in a schema of its own.
+CREATE DATABASE IF NOT EXISTS `hushrotate`;
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES ON `hushrotate`.* TO 'hushproxy'@'%';

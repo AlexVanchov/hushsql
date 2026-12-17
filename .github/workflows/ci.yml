@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Weekly, so a new advisory shows up without a push.
+    - cron: "17 5 * * 1"
 
 permissions:
   contents: read
@@ -15,6 +18,8 @@ concurrency:
 jobs:
   unit:
     name: Build, vet, unit tests
+    # The weekly run is for govulncheck only.
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -26,8 +31,20 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./internal/... ./cmd/...
 
+  vulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
   gates:
-    name: Gates 0-5 (Docker)
+    name: Gates 0-6 (Docker)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -35,7 +52,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: make gate-5
+      - run: make gate-6
       - name: Container logs on failure
         if: failure()
         run: docker compose -f deploy/docker-compose.yml --profile test logs --no-color --tail 200

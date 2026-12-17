@@ -158,6 +158,8 @@ func main() {
 			err = fingerprint()
 		case "drain":
 			err = drain()
+		case "auditfull":
+			err = auditFull()
 		default:
 			err = fmt.Errorf("unknown mode %q", os.Args[1])
 		}

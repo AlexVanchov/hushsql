@@ -1,0 +1,103 @@
+# HushSQL for operators: the proxy only, in front of a MySQL you run elsewhere.
+# Experimental and unaudited software: read README.md ("Known gaps") and REPORT.md first.
+#
+# Before the first start:
+#   1. Create the backend account:         backend-account.sql
+#   2. Put the key files into ./secrets:   see the list under "secrets:" below
+#   3. Create the revocation list:         install -d -m 700 -o 65532 -g 65532 revocation
+#                                          install -m 600 -o 65532 -g 65532 /dev/null revocation/revoked.txt
+#      (the server does not start without the file, and refuses every token while it is missing)
+#   4. cp env.example .env, fill it in, chmod 600 .env
+#   5. Edit hushsql.yaml: your tables, roles and users
+#   6. docker compose run --rm hushsql check -config /etc/hushsql/hushsql.yaml
+#   7. docker compose up -d
+#
+# Every file in ./secrets must be owned by uid 65532 (the container user) with mode 600:
+# the server refuses key files that group or others can access.
+# The backend password and the password verifier reach the server as environment variables
+# (from .env), not as files: keep .env at mode 600 and out of backups that others can read.
+name: hushsql-production
+
+services:
+  hushsql:
+    # Build from a release tag of this repository, or set HUSHSQL_IMAGE to a released image
+    # pinned by digest (ghcr.io/alexvanchov/hushsql@sha256:...). Do not track "latest".
+    image: ${HUSHSQL_IMAGE:-hushsql:local}
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile        # base image pinned by digest; the result is the static binary on scratch
+      args:
+        HUSH_UID: "65532"
+        HUSH_GID: "65532"
+        VERSION: ${HUSHSQL_VERSION:-local}
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    # Longer than shutdown.grace in hushsql.yaml, so running statements can finish.
+    stop_grace_period: 30s
+    ports:
+      # Loopback only by default. To serve other hosts, name a private interface
+      # ("10.0.0.5:3306:3306") and restrict it with a firewall. A bare "3306:3306" listens on
+      # every interface, and Docker's own rules bypass ufw and firewalld.
+      - "127.0.0.1:${HUSHSQL_PORT:-3306}:3306"
+      # /metrics, /healthz and /readyz have no TLS and no authentication: keep them on loopback
+      # and let the scraper reach them from this host.
+      - "127.0.0.1:${HUSHSQL_METRICS_PORT:-9104}:9104"
+    environment:
+      # Referenced as ${NAME} in hushsql.yaml. The server does not start while one is unset.
+      HUSHSQL_BACKEND_ADDR: ${HUSHSQL_BACKEND_ADDR:?set HUSHSQL_BACKEND_ADDR in .env}
+      HUSHSQL_BACKEND_USER: ${HUSHSQL_BACKEND_USER:-hushproxy}
+      HUSHSQL_BACKEND_PASSWORD: ${HUSHSQL_BACKEND_PASSWORD:?set HUSHSQL_BACKEND_PASSWORD in .env}
+      HUSHSQL_TOKEN_ISSUER: ${HUSHSQL_TOKEN_ISSUER:?set HUSHSQL_TOKEN_ISSUER in .env}
+      HUSHSQL_TOKEN_AUDIENCE: ${HUSHSQL_TOKEN_AUDIENCE:?set HUSHSQL_TOKEN_AUDIENCE in .env}
+      HUSHSQL_APP_PASSWORD_HASH: ${HUSHSQL_APP_PASSWORD_HASH:?set HUSHSQL_APP_PASSWORD_HASH in .env}
+    secrets:
+      - master.key
+      - audit.key
+      - auth.pub
+      - tls-cert.pem
+      - tls-key.pem
+      - backend-ca.pem
+    volumes:
+      - ./hushsql.yaml:/etc/hushsql/hushsql.yaml:ro
+      # The directory, not the file: a list replaced by rename must become visible.
+      - ./revocation:/etc/hushsql/revocation:ro
+      # Audit log, its head file and the shape registry. Back it up; ship the audit log elsewhere.
+      - hushsql-data:/var/lib/hushsql
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/hushsql", "healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    # Size memory for max_connections x max_result_bytes in the worst case (results are buffered).
+    mem_limit: 2g
+    cpus: 2.0
+    pids_limit: 256
+    ulimits:
+      nofile: {soft: 65536, hard: 65536}
+    logging:
+      driver: json-file
+      options: {max-size: "50m", max-file: "5"}
+
+# Files, not environment variables: they are mounted at /run/secrets/<name>.
+# Each is a single-file mount: after replacing one (a renewed certificate), restart the
+# container; SIGHUP alone would re-read the old file.
+secrets:
+  master.key:                # hushsql keygen ./secrets/master.key   (back it up: without it the data is lost)
+    file: ./secrets/master.key
+  audit.key:                 # hushsql keygen ./secrets/audit.key    (keep a copy off this host for "audit verify")
+    file: ./secrets/audit.key
+  auth.pub:                  # Ed25519 public key (PEM) of the service that issues subject tokens
+    file: ./secrets/auth.pub
+  tls-cert.pem:              # certificate chain the clients verify
+    file: ./secrets/tls-cert.pem
+  tls-key.pem:
+    file: ./secrets/tls-key.pem
+  backend-ca.pem:            # CA that signed the MySQL server certificate
+    file: ./secrets/backend-ca.pem
+
+volumes:
+  hushsql-data:

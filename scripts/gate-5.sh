@@ -70,7 +70,7 @@ echo "start-up: backend certificate from another CA or for another name refused"
 
 # --- hushsql passwd: verifier from stdin, the password is not echoed ---
 PROBE_PW=gate5-probe-password
-out=$(printf '%s\n' "$PROBE_PW" | $C run --rm --no-deps -T hushsql passwd 2>&1) || { echo "$out" | head -3; fail "passwd"; }
+out=$(printf '%s\n' "$PROBE_PW" | $C run --rm --no-deps -T hushsql passwd 2>/dev/null) || { echo "$out" | head -3; fail "passwd"; }
 case "$out" in '$argon2id$v=19$m='*) ;; *) fail "passwd prints no argon2id verifier";; esac
 if echo "$out" | grep -qF "$PROBE_PW"; then fail "passwd echoes the password"; fi
 rc=0; out=$(printf 'short\n' | $C run --rm --no-deps -T hushsql passwd 2>&1) || rc=$?
@@ -107,6 +107,19 @@ if echo "$grants" | grep -v '^GRANT USAGE ON \*\.\* TO ' | grep -q -e ' ON \*\.\
 fi
 echo "backend account: $(echo "$grants" | wc -l) grant lines, schema-level only; MySQL refuses SET GLOBAL and mysql.* directly"
 
+# --- audit: a copy of the log and its head as they are now, used further down ---
+AUDIT=/var/lib/hushsql/audit.jsonl
+AUDIT_ENF=/var/lib/hushsql/audit-enforce.jsonl
+AUDIT_KEY=/etc/hushsql/secrets/audit.key
+EARLY=/var/lib/hushsql/audit-early.jsonl
+PROBE=/var/lib/hushsql/audit-probe.jsonl
+DT="$C --profile test run --rm --no-deps -T datatool"
+hush_audit() { $C exec -T hushsql hushsql audit "$@" 2>&1; }
+# Standard output only where the output is parsed.
+audit_head() { $C exec -T hushsql hushsql audit head -key "$AUDIT_KEY" "$1" 2>/dev/null; }
+# Head before log: a copy may be longer than its head, never shorter.
+$DT "set -e; cp $AUDIT.head $EARLY.head; cp $AUDIT $EARLY" || fail "copy the audit log"
+
 # --- black-box suite through the proxy ---
 $C --profile test build -q security-prod >/dev/null || fail "build security-prod"
 rc=0
@@ -118,7 +131,8 @@ fi
 echo "$out" | grep '^INFO ' || true
 echo "security-prod: $(echo "$out" | grep -c '^PASS ') passed"
 
-run_prod() { $C --profile test run --rm --no-deps -T security-prod "$@" 2>&1; }
+# Standard output only: compose writes its progress lines to standard error.
+run_prod() { $C --profile test run --rm --no-deps -T security-prod "$@" 2>/dev/null; }
 
 # --- logs: structured, failed logins named, no password ---
 logs=$(docker logs "$($C ps -q hushsql)" 2>&1)
@@ -163,9 +177,80 @@ state=$($C exec -T mysql mysql -uroot -p"$ROOT_PW" -N -B -e "SELECT CONCAT(@@glo
 [ "$state" = "0|FILE|0" ] || fail "general log state: $state"
 echo "general log: off, empty"
 
-for f in /var/lib/hushsql/audit.jsonl /var/lib/hushsql/audit-enforce.jsonl; do
-  $C exec -T hushsql hushsql audit verify "$f" >/dev/null || fail "audit verify $f"
+# --- audit chain: key, deleted tail, external anchor ---
+$DT "set -e; cp $AUDIT.head $PROBE.head; cp $AUDIT $PROBE" || fail "copy the audit log"
+audit_fails() { # label, pattern, audit args...
+  local label=$1 pattern=$2 out rc=0; shift 2
+  out=$(hush_audit "$@") || rc=$?
+  [ "$rc" -ne 0 ] || fail "audit: $label: accepted"
+  echo "$out" | grep -q -- "$pattern" || { echo "$out" | tail -2; fail "audit: $label: message does not match '$pattern'"; }
+}
+hush_audit verify -key "$AUDIT_KEY" "$PROBE" >/dev/null || fail "audit: the copy does not verify (control)"
+audit_fails "verify without the key" 'log is keyed: pass the audit key (log key id [0-9a-f]\{16\})' verify "$PROBE"
+# Any other key will do as the wrong one: the data master key is at hand in the container.
+audit_fails "verify with another key" 'wrong audit key (log key id [0-9a-f]\{16\}, given key id [0-9a-f]\{16\})' verify -key /etc/hushsql/secrets/master.key "$PROBE"
+audit_fails "head without the key" 'log is keyed: pass the audit key' head "$PROBE"
+anchor=$(audit_head "$PROBE") || fail "audit head"
+a_seq=${anchor%% *}; a_hash=${anchor##* }
+case "$a_seq" in ''|*[!0-9]*) fail "audit head prints no sequence number: $anchor";; esac
+[ "${#a_hash}" -eq 64 ] || fail "audit head prints no chain value: $anchor"
+hush_audit verify -key "$AUDIT_KEY" -expect-seq "$a_seq" -expect-hash "$a_hash" "$PROBE" >/dev/null || fail "audit: verify against its own anchor"
+$DT "sed -i '\$d' $PROBE" || fail "cut the last audit line"
+audit_fails "last line deleted" 'tail is missing' verify -key "$AUDIT_KEY" "$PROBE"
+# A rewrite an attacker with both files can do: put back an older log with its own older head.
+# It is consistent in itself; only the anchor stored elsewhere shows that entries are gone.
+e_seq=$(audit_head "$EARLY") || fail "audit head of the earlier copy"
+e_seq=${e_seq%% *}
+[ "$e_seq" -lt "$a_seq" ] || fail "audit: the suite wrote no entries between the two copies ($e_seq, $a_seq)"
+hush_audit verify -key "$AUDIT_KEY" "$EARLY" >/dev/null || fail "audit: the earlier copy does not verify"
+audit_fails "older log and head put back" 'tail is missing' verify -key "$AUDIT_KEY" -expect-seq "$a_seq" -expect-hash "$a_hash" "$EARLY"
+wrong_hash=$(printf '%064d' 0)
+audit_fails "anchor with another chain value" 'log was rewritten' verify -key "$AUDIT_KEY" -expect-seq "$a_seq" -expect-hash "$wrong_hash" "$AUDIT"
+$DT "rm -f $PROBE $PROBE.head $EARLY $EARLY.head" || fail "remove the audit copies"
+echo "audit: key required (key id named), wrong key refused, deleted tail and replaced log detected by head and anchor (seq $a_seq)"
+
+# --- audit rotation: move the file, SIGHUP, both files verify as one chain ---
+enforce_id=$($C --profile test ps -q hushsql-enforce)
+n_rot=$($DT "ls $AUDIT_ENF.* 2>/dev/null | grep -c '\.rot$' || true")
+ROTATED="$AUDIT_ENF.$((n_rot + 1)).rot"
+$DT "mv $AUDIT_ENF $ROTATED" || fail "move the enforce audit log"
+$C --profile test kill -s HUP hushsql-enforce >/dev/null 2>&1 || fail "send SIGHUP to hushsql-enforce"
+ok=""
+for _ in $(seq 1 20); do
+  if docker logs "$enforce_id" 2>&1 | grep -q 'SIGHUP: audit log reopened'; then ok=1; break; fi
+  sleep 0.5
 done
+[ -n "$ok" ] || fail "audit rotation: no reopen after SIGHUP"
+# One more audited statement, into the new file (an unknown shape is rejected and recorded).
+$C exec -T mysql mysql -h hushsql-enforce --ssl-mode=VERIFY_IDENTITY --ssl-ca=/etc/mysql-tls/ca.pem -uapp -papp-test-password hushtest \
+  -e "SELECT email, id FROM review_accounts WHERE id = 987654" >/dev/null 2>&1 || true
+# Every rotated file in order, then the live one.
+enforce_logs=$($DT "ls -1v $AUDIT_ENF.*.rot") || fail "list rotated audit logs"
+enforce_logs="$(echo $enforce_logs) $AUDIT_ENF"
+out=$(hush_audit verify -key "$AUDIT_KEY" $enforce_logs) || { echo "$out" | tail -2; fail "audit rotation: old and new file do not verify as one chain"; }
+$DT "[ -s $AUDIT_ENF ]" || fail "audit rotation: nothing was written to the new file"
+audit_fails "rotated: new file alone" 'log does not start at seq 1' verify -key "$AUDIT_KEY" "$AUDIT_ENF"
+hush_audit verify -key "$AUDIT_KEY" -partial "$AUDIT_ENF" >/dev/null || fail "audit rotation: new file with -partial"
+echo "audit rotation: mv + SIGHUP, $(echo "$out" | head -1 | tr -d '\r') over $(echo $enforce_logs | wc -w) files; the new file alone is refused without -partial"
+
+# --- audit log that cannot be written: statements on protected tables are refused ---
+$C --profile test build -q hushsql-auditfull >/dev/null || fail "build hushsql-auditfull"
+$C --profile test up -d --force-recreate --no-deps --wait hushsql-auditfull >/dev/null 2>&1 || fail "start hushsql-auditfull"
+rc=0
+out=$($C --profile test run --rm --no-deps -T -e HUSH_HOST=hushsql-auditfull security-prod auditfull 2>/dev/null) || rc=$?
+echo "$out" | grep -q '^PASS auditfull' || rc=1
+if [ "$rc" -ne 0 ]; then echo "$out" | head -5; fail "audit log full"; fi
+full_id=$($C --profile test ps -q hushsql-auditfull)
+docker logs "$full_id" 2>&1 | grep -q '"msg":"audit entry not written"' || fail "audit log full: the server logged no failed entry"
+# What was recorded before the log filled up is intact: the entry that did not fit was cut off again.
+$C --profile test exec -T hushsql-auditfull hushsql audit verify -key "$AUDIT_KEY" /audit/audit.jsonl >/dev/null || fail "audit log full: the log no longer verifies"
+$C --profile test rm -sf hushsql-auditfull >/dev/null 2>&1 || true
+# The full log is on that instance's own file system; drop the probe table with the instance.
+$C exec -T mysql mysql -uroot -p"$ROOT_PW" -e "DROP TABLE IF EXISTS hushtest.review_accounts_probe_with_a_name_too_long_to_fit_the_full_log" 2>/dev/null || true
+echo "audit, log full: $(echo "$out" | grep '^PASS auditfull' | sed 's/^PASS auditfull (\(.*\))$/\1/'); the log still verifies"
+
+hush_audit verify -key "$AUDIT_KEY" "$AUDIT" >/dev/null || fail "audit verify $AUDIT"
+hush_audit verify -key "$AUDIT_KEY" $enforce_logs >/dev/null || fail "audit verify $enforce_logs"
 echo "audit verify: ok"
 
 echo "GATE 5 PASS"

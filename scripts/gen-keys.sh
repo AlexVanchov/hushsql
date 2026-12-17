@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Test key material for deploy/: master key, token key pair, and a test CA
-# with certificates for the server and for the compose MySQL.
+# Test key material for deploy/: master keys, audit key, two token key pairs, the
+# revocation list, and a test CA with certificates for the server and for the compose MySQL.
+# Existing files are kept: a keyed audit log only opens with the key that wrote it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 d=deploy/secrets
@@ -10,7 +11,24 @@ if [ ! -s "$d/auth.key" ] || [ ! -s "$d/auth.pub" ]; then
   (umask 077; openssl genpkey -algorithm ed25519 -out "$d/auth.key")
   openssl pkey -in "$d/auth.key" -pubout -out "$d/auth.pub"
 fi
-chmod 600 "$d/master.key" "$d/auth.key" "$d/auth.pub"
+# master-2.key is the second ring key of the rotation gate; audit.key keys the audit chain.
+for k in master-2 audit; do
+  [ -s "$d/$k.key" ] || (umask 077; openssl rand -hex 32 > "$d/$k.key")
+done
+# A second issuer key: the server verifies with both, tokens name one by kid.
+if [ ! -s "$d/auth-2.key" ] || [ ! -s "$d/auth-2.pub" ]; then
+  (umask 077; openssl genpkey -algorithm ed25519 -out "$d/auth-2.key")
+  openssl pkey -in "$d/auth-2.key" -pubout -out "$d/auth-2.pub"
+fi
+chmod 600 "$d/master.key" "$d/master-2.key" "$d/audit.key" "$d/auth.key" "$d/auth.pub" "$d/auth-2.key" "$d/auth-2.pub"
+# The directory is mounted, not the file: a file mount would pin the inode and hide a replaced list.
+mkdir -p "$d/revocation"
+chmod 700 "$d/revocation"
+# HUSH_RESET_REVOCATIONS=1 empties the list (gate-0): the directory outlives the volumes.
+if [ -n "${HUSH_RESET_REVOCATIONS:-}" ] || [ ! -e "$d/revocation/revoked.txt" ]; then
+  rm -f "$d/revocation"/*
+  (umask 077; printf '# revoked subject tokens: one jti per line, or sub:<id>\n' > "$d/revocation/revoked.txt")
+fi
 
 new_ca() { # key file, certificate file, common name
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
@@ -34,8 +52,11 @@ if [ ! -s "$d/ca.pem" ] || [ ! -s "$d/ca-key.pem" ]; then
   rm -f "$d/tls-cert.pem" "$d/mysql-cert.pem"
 fi
 # HUSH_REISSUE_TLS=1 writes a new server certificate into the same files (for the reload test).
-if [ -n "${HUSH_REISSUE_TLS:-}" ] || [ ! -s "$d/tls-cert.pem" ] || [ ! -s "$d/tls-key.pem" ]; then
-  (umask 077; issue tls "hushsql,hushsql-enforce,localhost")
+names="hushsql,hushsql-enforce,hushsql-auditfull,hushsql-rotate,localhost"
+# Also re-issued when a certificate from an earlier version lacks a name.
+if [ -n "${HUSH_REISSUE_TLS:-}" ] || [ ! -s "$d/tls-cert.pem" ] || [ ! -s "$d/tls-key.pem" ] ||
+  ! openssl x509 -in "$d/tls-cert.pem" -noout -checkhost hushsql-rotate 2>/dev/null | grep -q 'does match'; then
+  (umask 077; issue tls "$names")
 fi
 [ -s "$d/mysql-cert.pem" ] && [ -s "$d/mysql-key.pem" ] || (umask 077; issue mysql "mysql,localhost")
 # A second CA that signed nothing: clients that trust only it must refuse the server.

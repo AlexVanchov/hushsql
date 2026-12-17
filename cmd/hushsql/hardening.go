@@ -57,26 +57,39 @@ func newVerifier(st policy.SubjectTokens) (*subject.Verifier, error) {
 	return v, nil
 }
 
+// auditKey loads audit.key (nil when the chain is unkeyed) and refuses one
+// that equals a data master key.
+func auditKey(pol *policy.Policy) ([]byte, error) {
+	if pol.Audit.Key == "" {
+		return nil, nil
+	}
+	key, err := loadKeyFile(pol.Audit.Key)
+	if err != nil {
+		return nil, fmt.Errorf("audit key: %w", err)
+	}
+	if len(pol.Keys.Files()) > 0 {
+		masters, err := masterKeys(pol.Keys)
+		if err != nil {
+			return nil, fmt.Errorf("keys: %w", err)
+		}
+		// One key for both would let the log host decrypt data.
+		for _, master := range masters {
+			if subtle.ConstantTimeCompare(key, master) == 1 {
+				return nil, errors.New("audit key: must differ from the data master key")
+			}
+		}
+	}
+	return key, nil
+}
+
 // openAudit opens the audit log with the policy's key and sync mode.
 func openAudit(pol *policy.Policy) (*audit.Log, error) {
 	opt := audit.Options{Sync: pol.Audit.Sync}
-	if pol.Audit.Key != "" {
-		key, err := loadKeyFile(pol.Audit.Key)
-		if err != nil {
-			return nil, fmt.Errorf("audit key: %w", err)
-		}
-		if len(pol.Keys.Files()) > 0 {
-			masters, err := masterKeys(pol.Keys)
-			if err != nil {
-				return nil, fmt.Errorf("keys: %w", err)
-			}
-			// One key for both would let the log host decrypt data.
-			for _, master := range masters {
-				if subtle.ConstantTimeCompare(key, master) == 1 {
-					return nil, errors.New("audit key: must differ from the data master key")
-				}
-			}
-		}
+	key, err := auditKey(pol)
+	if err != nil {
+		return nil, err
+	}
+	if key != nil {
 		opt.Key = key
 		kid, err := audit.KeyID(key)
 		if err != nil {

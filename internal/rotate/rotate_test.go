@@ -558,3 +558,23 @@ func TestRemainingRowsFailTheRun(t *testing.T) {
 		t.Fatalf("code %d, %v\n%s", code, err, out.String())
 	}
 }
+
+func TestReportSummaryCounts(t *testing.T) {
+	e := engine(2, 1, 2)
+	f := &fakeStore{unique: map[string]bool{"Email": true}}
+	f.put(t, e, 1, "1", "same@example.com", "1")
+	f.put(t, e, 2, "2", "Same@example.com", "2")
+	f.put(t, e, 1, "3", "other@example.com", "3")
+	var out bytes.Buffer
+	code, sum, err := ReportSummary(&out, f, e, []Target{testTarget}, Options{}, false)
+	if err != nil || code != 1 {
+		t.Fatalf("code %d, err %v", code, err)
+	}
+	// Subject 1's email collides; its phone, and both values of subject 3, are rotated.
+	if sum != (Summary{Rotated: 3, Failed: 1, Remaining: 1}) {
+		t.Fatalf("summary %+v", sum)
+	}
+	if code, sum, err := ReportSummary(&out, f, e, []Target{testTarget}, Options{}, true); err != nil || code != 0 || sum.Remaining != 1 || sum.Rotated != 0 {
+		t.Fatalf("status only: code %d, summary %+v, err %v", code, sum, err)
+	}
+}

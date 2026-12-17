@@ -65,6 +65,10 @@ services:
       # Only what the server reads: the token signing key stays outside.
       - ./secrets/master.key:/etc/hushsql/secrets/master.key:ro
       - ./secrets/auth.pub:/etc/hushsql/secrets/auth.pub:ro
+      - ./secrets/auth-2.pub:/etc/hushsql/secrets/auth-2.pub:ro
+      - ./secrets/audit.key:/etc/hushsql/secrets/audit.key:ro
+      # The directory, not the file: a replaced list must become visible.
+      - ./secrets/revocation:/etc/hushsql/revocation:ro
       - ./secrets/tls-cert.pem:/etc/hushsql/secrets/tls-cert.pem:ro
       - ./secrets/tls-key.pem:/etc/hushsql/secrets/tls-key.pem:ro
       - ./secrets/ca.pem:/etc/hushsql/secrets/ca.pem:ro
@@ -82,6 +86,50 @@ services:
       # Only what the server reads: the token signing key stays outside.
       - ./secrets/master.key:/etc/hushsql/secrets/master.key:ro
       - ./secrets/auth.pub:/etc/hushsql/secrets/auth.pub:ro
+      - ./secrets/auth-2.pub:/etc/hushsql/secrets/auth-2.pub:ro
+      - ./secrets/audit.key:/etc/hushsql/secrets/audit.key:ro
+      # The directory, not the file: a replaced list must become visible.
+      - ./secrets/revocation:/etc/hushsql/revocation:ro
+      - ./secrets/tls-cert.pem:/etc/hushsql/secrets/tls-cert.pem:ro
+      - ./secrets/tls-key.pem:/etc/hushsql/secrets/tls-key.pem:ro
+      - ./secrets/ca.pem:/etc/hushsql/secrets/ca.pem:ro
+      - hushsql-data:/var/lib/hushsql
+
+  # Gate 5: an instance whose audit log cannot grow past a few entries.
+  hushsql-auditfull:
+    <<: *hushsql-hardening
+    profiles: ["test"]
+    build: *hushsql-build
+    depends_on:
+      mysql:
+        condition: service_healthy
+    tmpfs:
+      - /audit:size=16k,uid=${HUSH_UID:-1000},gid=${HUSH_GID:-1000},mode=0700
+    volumes:
+      - ./hushsql-auditfull.yaml:/etc/hushsql/hushsql.yaml:ro
+      - ./secrets/master.key:/etc/hushsql/secrets/master.key:ro
+      - ./secrets/audit.key:/etc/hushsql/secrets/audit.key:ro
+      - ./secrets/tls-cert.pem:/etc/hushsql/secrets/tls-cert.pem:ro
+      - ./secrets/tls-key.pem:/etc/hushsql/secrets/tls-key.pem:ro
+      - ./secrets/ca.pem:/etc/hushsql/secrets/ca.pem:ro
+
+  # Gate 6: master-key rotation on its own schema and policy; HUSH_ROTATE_CONFIG picks the key ring.
+  hushsql-rotate:
+    <<: *hushsql-hardening
+    profiles: ["test"]
+    build: *hushsql-build
+    depends_on:
+      mysql:
+        condition: service_healthy
+    command: ["-config", "/etc/hushsql/rotate/${HUSH_ROTATE_CONFIG:-single}.yaml"]
+    environment:
+      HUSHSQL_SHAPES_MODE: ${HUSH_ROTATE_SHAPES:-learn}
+    volumes:
+      - ./rotate:/etc/hushsql/rotate:ro
+      - ./secrets/master.key:/etc/hushsql/secrets/master.key:ro
+      - ./secrets/master-2.key:/etc/hushsql/secrets/master-2.key:ro
+      - ./secrets/auth.pub:/etc/hushsql/secrets/auth.pub:ro
+      - ./secrets/audit.key:/etc/hushsql/secrets/audit.key:ro
       - ./secrets/tls-cert.pem:/etc/hushsql/secrets/tls-cert.pem:ro
       - ./secrets/tls-key.pem:/etc/hushsql/secrets/tls-key.pem:ro
       - ./secrets/ca.pem:/etc/hushsql/secrets/ca.pem:ro
@@ -199,10 +247,32 @@ services:
     build:
       context: ..
       dockerfile: test/security/prod/Dockerfile
+    # As the invoking user: it replaces the revocation list and reads the audit log.
+    user: "${HUSH_UID:-1000}:${HUSH_GID:-1000}"
     environment:
       <<: *hush-env
       BACKEND_USER: hushproxy
       BACKEND_PASSWORD: hushproxy-test-backend
+      HUSH_AUTH_KEY: /run/secrets/auth.key
+      HUSH_AUTH_KEY_2: /run/secrets/auth-2.key
+      HUSH_REVOKED_DIR: /run/revocation
+    volumes:
+      - ./secrets/auth.key:/run/secrets/auth.key:ro
+      - ./secrets/auth-2.key:/run/secrets/auth-2.key:ro
+      - ./secrets/revocation:/run/revocation
+      - hushsql-data:/var/lib/hushsql:ro
+      - ./secrets/ca.pem:/run/secrets/ca.pem:ro
+      - ./secrets/wrong-ca.pem:/run/secrets/wrong-ca.pem:ro
+
+  security-rotate:
+    profiles: ["test"]
+    build:
+      context: ..
+      dockerfile: test/security/rotate/Dockerfile
+    environment:
+      <<: *hush-env
+      HUSH_HOST: hushsql-rotate
+      HUSH_DB: hushrotate
       HUSH_AUTH_KEY: /run/secrets/auth.key
     volumes:
       - ./secrets/auth.key:/run/secrets/auth.key:ro

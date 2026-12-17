@@ -2,6 +2,9 @@ package main
 
 import (
 	"net"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,5 +53,35 @@ func TestVerifyBackendEscapeHatch(t *testing.T) {
 	// No backend is listening: the check must not even connect.
 	if err := verifyBackend(pol, backend.Config{Addr: "127.0.0.1:1", User: "root"}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAuditKeyMustDifferFromMasterKeys(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, hexKey string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(hexKey+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	k1 := write("master.key", strings.Repeat("11", 32))
+	k2 := write("master-2.key", strings.Repeat("22", 32))
+	own := write("audit.key", strings.Repeat("33", 32))
+	copyOf2 := write("audit-copy.key", strings.Repeat("22", 32))
+	keys := policy.Keys{Ring: policy.KeyRing{1: k1, 2: k2}, Current: 2}
+
+	if key, err := auditKey(&policy.Policy{Keys: keys}); err != nil || key != nil {
+		t.Fatalf("no audit key: %v, %v", key != nil, err)
+	}
+	if key, err := auditKey(&policy.Policy{Keys: keys, Audit: policy.Audit{Key: own}}); err != nil || len(key) != 32 {
+		t.Fatalf("own key refused: %v", err)
+	}
+	// Same bytes as ring key 2 under another path.
+	if _, err := auditKey(&policy.Policy{Keys: keys, Audit: policy.Audit{Key: copyOf2}}); err == nil {
+		t.Fatal("an audit key equal to a ring key was accepted")
+	}
+	if _, err := auditKey(&policy.Policy{Keys: keys, Audit: policy.Audit{Key: filepath.Join(dir, "missing.key")}}); err == nil {
+		t.Fatal("a missing audit key was accepted")
 	}
 }

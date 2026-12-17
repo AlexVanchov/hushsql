@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/AlexVanchov/hushsql/internal/audit"
 	"github.com/AlexVanchov/hushsql/internal/crypt"
 	"github.com/AlexVanchov/hushsql/internal/policy"
 	"github.com/AlexVanchov/hushsql/internal/rotate"
@@ -92,5 +93,64 @@ func TestRotateConfigErrors(t *testing.T) {
 		if code != 1 || err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: code %d, err %v", name, code, err)
 		}
+	}
+}
+
+// The tool's audit entries go to a chain of their own, one writer at a time.
+func TestRotateAuditLog(t *testing.T) {
+	dir := t.TempDir()
+	pol := &policy.Policy{
+		Keys:  policy.Keys{Path: genKey(t, dir, "master.key")},
+		Audit: policy.Audit{Path: filepath.Join(dir, "audit.jsonl"), Key: genKey(t, dir, "audit.key")},
+	}
+	rec, err := openRotateAudit(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openRotateAudit(pol); err == nil || !strings.Contains(err.Error(), "another rotate run") {
+		t.Fatalf("a second run got the log: %v", err)
+	}
+	for _, o := range []string{"rotate:start", "rotate:complete rotated=2 superseded=0 failed=0 remaining=0"} {
+		if err := rec.append([]string{"db.customers"}, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec.close()
+
+	key, err := loadKeyFile(pol.Audit.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := pol.Audit.Path + rotateAuditSuffix
+	rep, err := audit.VerifyFiles([]string{path}, audit.VerifyOptions{Key: key})
+	if err != nil || rep.Entries != 2 {
+		t.Fatalf("verify: %v, %+v", err, rep)
+	}
+	data, _ := os.ReadFile(path)
+	if !strings.Contains(string(data), `"role":"rotate"`) || !strings.Contains(string(data), `"outcome":"rotate:complete rotated=2`) {
+		t.Fatal("entries do not carry role and outcome")
+	}
+	// The server's own log was not created or touched.
+	if _, err := os.Stat(pol.Audit.Path); !os.IsNotExist(err) {
+		t.Fatalf("the server's audit log exists: %v", err)
+	}
+	// The lock ends with the run; the chain continues.
+	rec, err = openRotateAudit(pol)
+	if err != nil {
+		t.Fatalf("second run after the first: %v", err)
+	}
+	if err := rec.append(nil, "rotate:start"); err != nil {
+		t.Fatal(err)
+	}
+	rec.close()
+	if rep, err := audit.VerifyFiles([]string{path}, audit.VerifyOptions{Key: key}); err != nil || rep.Entries != 3 {
+		t.Fatalf("verify after the second run: %v", err)
+	}
+	// Same key rule as the server: not a master key.
+	pol.Audit.Key = pol.Keys.Path + ".copy"
+	master, _ := os.ReadFile(pol.Keys.Path)
+	os.WriteFile(pol.Audit.Key, master, 0o600)
+	if _, err := openRotateAudit(pol); err == nil {
+		t.Fatal("the master key was accepted as audit key")
 	}
 }

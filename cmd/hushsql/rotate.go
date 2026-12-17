@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
+	"github.com/AlexVanchov/hushsql/internal/audit"
 	"github.com/AlexVanchov/hushsql/internal/backend"
 	"github.com/AlexVanchov/hushsql/internal/crypt"
+	"github.com/AlexVanchov/hushsql/internal/policy"
 	"github.com/AlexVanchov/hushsql/internal/rotate"
 )
 
@@ -67,5 +70,72 @@ func runRotate(w io.Writer, cfgPath string, f rotate.Filter, opt rotate.Options,
 	if len(targets) == 0 {
 		return 1, fmt.Errorf("no protected table found on the backend")
 	}
-	return rotate.Report(w, &rotate.MySQL{DB: conn}, eng, targets, opt, statusOnly)
+	st := &rotate.MySQL{DB: conn}
+	if statusOnly || opt.DryRun || pol.Audit.Path == "" {
+		return rotate.Report(w, st, eng, targets, opt, statusOnly)
+	}
+	// Fail closed: without its start entry the run changes nothing.
+	rec, err := openRotateAudit(pol)
+	if err != nil {
+		return 1, fmt.Errorf("audit: %w", err)
+	}
+	defer rec.close()
+	names := make([]string, len(targets))
+	for i, t := range targets {
+		names[i] = t.String()
+	}
+	if err := rec.append(names, "rotate:start"); err != nil {
+		return 1, fmt.Errorf("audit: %w", err)
+	}
+	code, sum, rerr := rotate.ReportSummary(w, st, eng, targets, opt, false)
+	outcome := "rotate:complete"
+	switch {
+	case rerr != nil:
+		outcome = "rotate:stopped"
+	case code != 0:
+		outcome = "rotate:incomplete"
+	}
+	outcome += fmt.Sprintf(" rotated=%d superseded=%d failed=%d remaining=%d", sum.Rotated, sum.Superseded, sum.Failed, sum.Remaining)
+	if err := rec.append(names, outcome); err != nil && rerr == nil {
+		// The data is rotated; the missing record must not look like success.
+		return 1, fmt.Errorf("audit: finish entry not written: %w", err)
+	}
+	return code, rerr
+}
+
+// rotateAuditSuffix names the tool's own chain next to the server's log,
+// which has a single writer: the server.
+const rotateAuditSuffix = ".rotate"
+
+type rotateAudit struct {
+	log    *audit.Log
+	unlock func()
+}
+
+func openRotateAudit(pol *policy.Policy) (*rotateAudit, error) {
+	key, err := auditKey(pol)
+	if err != nil {
+		return nil, err
+	}
+	path := pol.Audit.Path + rotateAuditSuffix
+	// Two runs at once would interleave their lines and break the chain.
+	unlock, err := lockFile(path + ".lock")
+	if err != nil {
+		return nil, err
+	}
+	l, err := audit.OpenOptions(path, audit.Options{Key: key, Sync: policy.AuditSyncAlways})
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	return &rotateAudit{log: l, unlock: unlock}, nil
+}
+
+func (r *rotateAudit) append(tables []string, outcome string) error {
+	return r.log.Append(audit.Entry{Role: "rotate", Table: strings.Join(tables, ","), Outcome: outcome})
+}
+
+func (r *rotateAudit) close() {
+	_ = r.log.Close()
+	r.unlock()
 }

@@ -1,0 +1,66 @@
+# Example systemd unit for running the static binary without Docker.
+#
+#   install -m 0755 hushsql /usr/local/bin/hushsql
+#   useradd --system --home /var/lib/hushsql --shell /usr/sbin/nologin hushsql
+#   install -d -m 0750 -o root -g hushsql /etc/hushsql
+#   install -d -m 0700 -o hushsql -g hushsql /etc/hushsql/secrets /etc/hushsql/revocation
+#   /etc/hushsql/hushsql.yaml   from deploy/production/hushsql.yaml, with /run/secrets/ replaced by /etc/hushsql/secrets/
+#                               and metrics.listen set to "127.0.0.1:9104"
+#   /etc/hushsql/hushsql.env    the HUSHSQL_* variables of deploy/production/env.example, mode 0600, owner root
+#                               (no quotes needed here: systemd does not expand "$" in this file)
+#   key files in /etc/hushsql/secrets: owner hushsql, mode 0600
+[Unit]
+Description=HushSQL MySQL proxy
+Documentation=https://github.com/AlexVanchov/hushsql
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=hushsql
+Group=hushsql
+EnvironmentFile=/etc/hushsql/hushsql.env
+ExecStartPre=/usr/local/bin/hushsql check -config /etc/hushsql/hushsql.yaml
+ExecStart=/usr/local/bin/hushsql -config /etc/hushsql/hushsql.yaml
+# Re-reads the TLS certificate and the revocation list, reopens the audit log after a rotation.
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2s
+# Longer than shutdown.grace in the policy.
+TimeoutStopSec=30s
+
+# /var/lib/hushsql (audit log, head file, shape registry), mode 0700.
+StateDirectory=hushsql
+StateDirectoryMode=0700
+UMask=0077
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+LimitNOFILE=65536
+MemoryMax=2G
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

@@ -214,10 +214,7 @@ func loadKey() error {
 	return nil
 }
 
-func tokFor(id int) string {
-	in := b64(`{"alg":"EdDSA","typ":"JWT"}`) + "." + b64(fmt.Sprintf(`{"sub":"%d","exp":%d}`, id, time.Now().Unix()+3600))
-	return in + "." + b64(string(ed25519.Sign(priv, []byte(in))))
-}
+func tokFor(id int) string { return testkit.Token(priv, fmt.Sprint(id), "customers") }
 
 // ---- mail sink (Mailpit API) ----
 

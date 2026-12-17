@@ -8,6 +8,7 @@ C="docker compose -f deploy/docker-compose.yml"
 ROOT_PW=hush-test-root
 AUDIT=/var/lib/hushsql/audit.jsonl
 AUDIT_ENF=/var/lib/hushsql/audit-enforce.jsonl
+AUDIT_KEY=/etc/hushsql/secrets/audit.key
 MARKERS=/tmp/hush-m3-markers.txt
 
 fail() { echo "GATE 3 FAIL ($1)"; exit 1; }
@@ -33,25 +34,35 @@ $C --profile test up -d --force-recreate --no-deps --wait hushsql-enforce >/dev/
 run_m3 enforce -e HUSH_HOST=hushsql-enforce
 
 # --- audit chain ---
+# The chain is keyed: verify always gets the key.
+averify() { $C exec -T hushsql hushsql audit verify -key "$AUDIT_KEY" "$@"; }
 for f in "$AUDIT" "$AUDIT_ENF"; do
-  $C exec -T hushsql hushsql audit verify "$f" >/dev/null || fail "audit verify $f"
+  averify "$f" >/dev/null || fail "audit verify $f"
 done
 echo "audit verify: $AUDIT, $AUDIT_ENF ok"
 
-# The server image has no shell: build the tampered copy on the data volume from the tool container.
+# The server image has no shell: build the copies on the data volume from the tool container.
+COPY=/var/lib/hushsql/audit-copy.jsonl
 TAMPERED=/var/lib/hushsql/audit-tampered.jsonl
 DT="$C --profile test run --rm --no-deps -T datatool"
 $DT '
   set -e
-  f='"$AUDIT"'; t='"$TAMPERED"'
-  n=$(wc -l < "$f"); [ "$n" -ge 3 ]
+  f='"$AUDIT"'; c='"$COPY"'; t='"$TAMPERED"'
+  # Head before log: a copy may be longer than its head, never shorter.
+  cp "$f.head" "$c.head"; cp "$f" "$c"
+  cp "$c.head" "$t.head"
+  n=$(wc -l < "$c"); [ "$n" -ge 3 ]
   mid=$((n / 2 + 1))
-  sed "${mid}s/\"outcome\":\"./\"outcome\":\"X/" "$f" > "$t"
-  [ "$(sha256sum < "$f")" != "$(sha256sum < "$t")" ]' || fail "could not build a tampered audit copy"
-rc=0; $C exec -T hushsql hushsql audit verify "$TAMPERED" >/dev/null 2>&1 || rc=$?
-$DT "rm -f $TAMPERED" || fail "remove tampered audit copy"
+  sed "${mid}s/\"outcome\":\"./\"outcome\":\"X/" "$c" > "$t"
+  [ "$(sha256sum < "$c")" != "$(sha256sum < "$t")" ]' || fail "could not build the audit copies"
+# Control: the same copy without the edit verifies, so the failure below is the edit.
+rc_copy=0; averify "$COPY" >/dev/null 2>&1 || rc_copy=$?
+rc=0; out=$(averify "$TAMPERED" 2>&1) || rc=$?
+$DT "rm -f $COPY $COPY.head $TAMPERED $TAMPERED.head" || fail "remove the audit copies"
+[ "$rc_copy" -eq 0 ] || fail "an untampered audit copy does not verify"
 [ "$rc" -ne 0 ] || fail "tampered audit copy still verifies"
-echo "audit verify: edited middle line rejected"
+echo "$out" | grep -q 'hash mismatch (line was modified)' || { echo "$out" | tail -2; fail "tampered audit copy fails for another reason than the edit"; }
+echo "audit verify: untampered copy accepted, edited middle line rejected"
 
 # --- byte search for the M3 plaintexts: audit logs, shape registry, backing store ---
 list=$($C --profile test run --rm --no-deps -T security-m3 -markers 2>/dev/null | tr -d '\r' | awk 'NF') || fail "marker list"

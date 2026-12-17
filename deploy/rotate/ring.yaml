@@ -1,0 +1,32 @@
+# Gate 6 (master-key rotation), steps 2-5: the old key stays readable, new writes use key 2.
+# The three files in this directory differ only in "keys:".
+listen: ":3306"
+tls: {cert: /etc/hushsql/secrets/tls-cert.pem, key: /etc/hushsql/secrets/tls-key.pem, require: true}
+backend:
+  dsn: "hushproxy:hushproxy-test-backend@tcp(mysql:3306)/"
+  tls: {ca: /etc/hushsql/secrets/ca.pem, mode: verify}
+log: {format: json, level: info}
+keys: {provider: file, ring: {1: /etc/hushsql/secrets/master.key, 2: /etc/hushsql/secrets/master-2.key}, current: 2}
+subject_tokens:
+  alg: EdDSA
+  public_key: /etc/hushsql/secrets/auth.pub
+  require_tbl: true
+  audience: hushsql-test
+  issuer: https://auth.hushsql.test
+  max_lifetime: 15m
+users:
+  app: {password_hash: "$argon2id$v=19$m=19456,t=2,p=1$jm89A5QurjkwJ+G66EdIhQ$6QpkKIv77Oe1tWgWOrTJhYqdkauwVVoOhsQh3TiWOzo", role: app}
+tables:
+  rot_customers:
+    subject: id
+    sensitive:
+      email: {normalize: email, mask: email}
+      phone: {normalize: digits, mask: last4}
+  rot_members:
+    subject: handle
+    sensitive:
+      email: {normalize: email, mask: email}
+roles:
+  app: {plaintext_budget: 100000/min}
+shapes: {mode: learn, file: /var/lib/hushsql/shapes-rotate.json}
+audit: {path: /var/lib/hushsql/audit-rotate.jsonl, key: /etc/hushsql/secrets/audit.key, sync: always, on_failure: reject}

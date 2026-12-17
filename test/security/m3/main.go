@@ -273,8 +273,13 @@ func jsonB(v any) []byte { b, _ := json.Marshal(v); return b }
 
 type claims = map[string]any
 
-func validClaims(sub string) claims {
-	return claims{"sub": sub, "exp": time.Now().Unix() + 3600}
+// validClaims is what the deployment accepts; a bad token changes one claim.
+func validClaims(sub string) claims { return testkit.Claims(sub, "customers") }
+
+func changed(sub string, change func(c claims)) claims {
+	c := validClaims(sub)
+	change(c)
+	return c
 }
 
 // mint builds header.payload.signature; sign nil means an empty signature.
@@ -659,7 +664,7 @@ func registerMain() {
 	other := func() ed25519.PrivateKey { _, k, _ := ed25519.GenerateKey(nil); return k }
 	bads := []bad{
 		{"expired", func() string {
-			return mint(edHdr, claims{"sub": "3101", "exp": time.Now().Unix() - 60}, edSign(priv))
+			return mint(edHdr, changed("3101", func(c claims) { c["iat"], c["exp"] = time.Now().Unix()-120, time.Now().Unix()-60 }), edSign(priv))
 		}},
 		{"other_key", func() string { return mint(edHdr, validClaims("3101"), edSign(other())) }},
 		{"alg_none_empty_signature", func() string {
@@ -678,7 +683,8 @@ func registerMain() {
 			t := tokFor(3102)
 			parts := strings.Split(t, ".")
 			pl, _ := base64.RawURLEncoding.DecodeString(parts[1])
-			i := strings.Index(string(pl), "3102") + 3
+			// Not the first "3102": the jti or a timestamp may hold these digits too.
+			i := strings.Index(string(pl), `"sub":"3102"`) + 10
 			pl[i] = '1' // sub 3102 -> 3101, signature kept
 			return parts[0] + "." + b64(pl) + "." + parts[2]
 		}},
@@ -690,11 +696,13 @@ func registerMain() {
 			return parts[0] + "." + parts[1] + "." + b64(sig)
 		}},
 		{"missing_sub", func() string {
-			return mint(edHdr, claims{"exp": time.Now().Unix() + 3600}, edSign(priv))
+			return mint(edHdr, changed("3101", func(c claims) { delete(c, "sub") }), edSign(priv))
 		}},
-		{"missing_exp", func() string { return mint(edHdr, claims{"sub": "3101"}, edSign(priv)) }},
+		{"missing_exp", func() string {
+			return mint(edHdr, changed("3101", func(c claims) { delete(c, "exp") }), edSign(priv))
+		}},
 		{"nbf_in_future", func() string {
-			return mint(edHdr, claims{"sub": "3101", "exp": time.Now().Unix() + 7200, "nbf": time.Now().Unix() + 3600}, edSign(priv))
+			return mint(edHdr, changed("3101", func(c claims) { c["nbf"] = time.Now().Unix() + 300 }), edSign(priv))
 		}},
 		{"garbage", func() string { return "this-is-not-a-jwt" }},
 	}
@@ -757,7 +765,11 @@ func registerMain() {
 
 	add("token_with_subject_text_not_numeric_reveals_nothing", func() error {
 		return app(func(s *sess) error {
-			for _, sub := range []string{"3101 ", "03101", "3101.0", "all", "*", "' OR 1=1"} {
+			// A subject the revocation list could not name is refused outright.
+			if err := isRejected(s.setText(mint(edHdr, validClaims("3101 "), edSign(priv))), "HSH005"); err != nil {
+				return fmt.Errorf("sub with trailing space: %w", err)
+			}
+			for _, sub := range []string{"03101", "3101.0", "all", "*", "' OR 1=1"} {
 				tok := mint(edHdr, validClaims(sub), edSign(priv))
 				if err := s.setText(tok); err != nil {
 					return fmt.Errorf("sub %q: %w", sub, err)
@@ -773,7 +785,7 @@ func registerMain() {
 
 	add("token_expires_inside_session", func() error {
 		return app(func(s *sess) error {
-			tok := mint(edHdr, claims{"sub": "3101", "exp": time.Now().Unix() + 3}, edSign(priv))
+			tok := mint(edHdr, changed("3101", func(c claims) { c["exp"] = time.Now().Unix() + 3 }), edSign(priv))
 			if err := s.setText(tok); err != nil {
 				return err
 			}

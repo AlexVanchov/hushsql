@@ -1,21 +1,16 @@
 package main
 
 import (
-	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -132,26 +127,11 @@ func withOptions(extra ...client.Option) []client.Option {
 // ---- tokens ----
 
 func token(sub string) (string, error) {
-	b, err := os.ReadFile(env("HUSH_AUTH_KEY", "/run/secrets/auth.key"))
+	priv, err := testkit.LoadSigningKey(env("HUSH_AUTH_KEY", "/run/secrets/auth.key"))
 	if err != nil {
 		return "", err
 	}
-	blk, _ := pem.Decode(b)
-	if blk == nil {
-		return "", errors.New("token key is not PEM")
-	}
-	k, err := x509.ParsePKCS8PrivateKey(blk.Bytes)
-	if err != nil {
-		return "", err
-	}
-	priv, ok := k.(ed25519.PrivateKey)
-	if !ok {
-		return "", fmt.Errorf("token key is %T", k)
-	}
-	b64 := base64.RawURLEncoding.EncodeToString
-	pl, _ := json.Marshal(map[string]any{"sub": sub, "exp": time.Now().Unix() + 600})
-	in := b64([]byte(`{"alg":"EdDSA","typ":"JWT"}`)) + "." + b64(pl)
-	return in + "." + b64(ed25519.Sign(priv, []byte(in))), nil
+	return testkit.Token(priv, sub, protected), nil
 }
 
 // ---- metrics ----
@@ -205,6 +185,8 @@ func registerHardened() {
 	registerLimits()
 	registerProtocol()
 	registerOperability()
+	registerTokens()
+	registerAudit()
 	// Last: it locks this container's address out for a few seconds.
 	registerLockout()
 }

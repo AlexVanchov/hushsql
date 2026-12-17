@@ -1,0 +1,72 @@
+# Policy template with every hardening option on. ${NAME} is replaced from the environment at
+# start-up; the server refuses to start while a variable is unset or a value still says CHANGE_ME.
+# Check a change before restarting:  hushsql check -config /etc/hushsql/hushsql.yaml
+# Paths are those of deploy/production/docker-compose.yml; adjust them for the systemd unit.
+listen: ":3306"
+
+# Clients must use TLS and should verify this certificate. SIGHUP re-reads the pair.
+tls:
+  cert: /run/secrets/tls-cert.pem
+  key: /run/secrets/tls-key.pem
+  min_version: "1.2"
+  require: true
+
+# The account of backend-account.sql. The server refuses to start if it holds more than
+# schema-level privileges, or if MySQL's certificate does not verify.
+backend:
+  dsn: "${HUSHSQL_BACKEND_USER}:${HUSHSQL_BACKEND_PASSWORD}@tcp(${HUSHSQL_BACKEND_ADDR})/"
+  tls: {ca: /run/secrets/backend-ca.pem, mode: verify}
+
+# One master key. To rotate (DECISIONS.md D88-D99): add the new key file as a secret, then
+#   keys: {provider: file, ring: {1: /run/secrets/master.key, 2: /run/secrets/master-2.key}, current: 2}
+# restart, run "hushsql rotate -config <this file>" until it exits 0, and only then drop key 1.
+# Until rotate has exited 0 a UNIQUE index on a sensitive column does not see values under the old key.
+keys: {provider: file, path: /run/secrets/master.key}
+
+subject_tokens:
+  alg: EdDSA
+  public_key: /run/secrets/auth.pub
+  # public_keys: [/run/secrets/auth-next.pub]   # a second issuer key while the issuer rotates its own
+  require_tbl: true
+  audience: "${HUSHSQL_TOKEN_AUDIENCE}"
+  issuer: "${HUSHSQL_TOKEN_ISSUER}"
+  max_lifetime: 15m
+  # One jti per line, or sub:<id>. Replace it by rename; while it is missing every token is refused.
+  revoked_file: /etc/hushsql/revocation/revoked.txt
+
+# Only verifiers are stored (hushsql passwd). One user per application; add yours here.
+users:
+  app: {password_hash: "${HUSHSQL_APP_PASSWORD_HASH}", role: app}
+
+# Your protected tables: the subject column names the person a row belongs to.
+tables:
+  customers:
+    subject: id
+    sensitive:
+      email: {normalize: email, mask: email}
+      phone: {normalize: digits, mask: last4}
+
+roles:
+  app: {plaintext_budget: 200/min, budget_scope: user}
+
+# Start in learn mode and run the application's full test suite through the proxy, so that every
+# statement it sends on a protected table is recorded. Then set mode: enforce and restart: from
+# then on an unknown statement shape is rejected (HSH002). Repeat after each application release
+# that changes its queries (learn in staging, ship the registry file with the release).
+shapes: {mode: learn, file: /var/lib/hushsql/shapes.json}
+
+# Keyed chain, fsync per entry, and no statement on a protected table without its entry.
+# Verify with the key from another host: hushsql audit verify -key <audit.key> <log>, and store
+# the output of "hushsql audit head" elsewhere to detect a replaced log (D68).
+audit:
+  path: /var/lib/hushsql/audit.jsonl
+  key: /run/secrets/audit.key
+  sync: always
+  on_failure: reject
+
+log: {format: json, level: info}
+# Inside the container; docker-compose.yml publishes it on the host's loopback only.
+metrics: {listen: ":9104"}
+shutdown: {grace: 20s}
+
+# auth: and limits: have safe defaults that are on without configuration; hushsql.example.yaml lists them.

@@ -338,14 +338,19 @@ func loadKey() error {
 
 func b64(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
 
+// tok is a token the deployment accepts; tbl "" means customers.
 func tok(sub, tbl string) string {
-	pl := map[string]any{"sub": sub, "exp": time.Now().Unix() + 3600}
-	if tbl != "" {
-		pl["tbl"] = tbl
+	if tbl == "" {
+		tbl = "customers"
 	}
-	pj, _ := json.Marshal(pl)
-	in := b64(`{"alg":"EdDSA","typ":"JWT"}`) + "." + b64(string(pj))
-	return in + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, []byte(in)))
+	return testkit.Token(priv, sub, tbl)
+}
+
+// tokWith is a valid token for subject 11 in customers after change.
+func tokWith(change func(c map[string]any)) string {
+	c := testkit.Claims("11", "customers")
+	change(c)
+	return testkit.SignToken(priv, map[string]any{"alg": "EdDSA", "typ": "JWT"}, c)
 }
 
 func setTok(s *sess, sub, tbl string) error {
@@ -868,7 +873,7 @@ func registerFinding4() {
 				tbl        string
 				revC, revA bool
 			}{
-				{"", true, true}, {"customers", true, false}, {"CUSTOMERS", true, false},
+				{"customers", true, false}, {"CUSTOMERS", true, false},
 				{"Review_Accounts", false, true}, {"orders", false, false},
 			} {
 				if err := setTok(s, "11", tc.tbl); err != nil {
@@ -890,17 +895,16 @@ func registerFinding4() {
 						tc.tbl, c == base[0].email, a == acctEmail, tc.revC, tc.revA)
 				}
 			}
-			if err := isRejected(s.exec("SET @subject_token = '"+tokRaw(`{"sub":"11","exp":9999999999,"tbl":""}`)+"'"), "HSH005"); err != nil {
+			// The deployment sets require_tbl: a token for every table is refused.
+			if err := isRejected(s.exec("SET @subject_token = '"+tokWith(func(c map[string]any) { delete(c, "tbl") })+"'"), "HSH005"); err != nil {
+				return fmt.Errorf("no tbl: %w", err)
+			}
+			if err := isRejected(s.exec("SET @subject_token = '"+tokWith(func(c map[string]any) { c["tbl"] = "" })+"'"), "HSH005"); err != nil {
 				return fmt.Errorf("empty tbl: %w", err)
 			}
-			return isRejected(s.exec("SET @subject_token = '"+tokRaw(`{"sub":"11","exp":9999999999,"tbl":7}`)+"'"), "HSH005")
+			return isRejected(s.exec("SET @subject_token = '"+tokWith(func(c map[string]any) { c["tbl"] = 7 })+"'"), "HSH005")
 		})
 	})
-}
-
-func tokRaw(payload string) string {
-	in := b64(`{"alg":"EdDSA","typ":"JWT"}`) + "." + b64(payload)
-	return in + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, []byte(in)))
 }
 
 // Finding 5: masks only come from values that decrypt for their row.
@@ -1410,7 +1414,7 @@ func registerTokens() {
 	}
 	ps = append(ps,
 		probe{q: "SET @subject_token = 'not-a-jwt'", want: "HSH005"},
-		probe{q: "SET @subject_token = '" + tokRaw(`{"sub":"11","exp":1}`) + "'", want: "HSH005"},
+		probe{q: "SET @subject_token = '" + tokWith(func(c map[string]any) { c["iat"], c["exp"] = time.Now().Unix()-120, time.Now().Unix()-60 }) + "'", want: "HSH005"},
 		probe{q: "SET @subject_token = ?", args: []any{int64(11)}, want: "HSH005"},
 		probe{q: "SET @subject_token = ?", args: []any{1.5}, want: "HSH005"},
 	)

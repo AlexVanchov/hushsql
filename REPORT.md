@@ -4,7 +4,7 @@ Experimental, unaudited, not for production. This report covers one autonomous b
 
 ## Gates passed
 
-Every gate passed on its first official run. Gates are cumulative (`make gate-4` runs all of them) and start from an empty volume.
+Every gate of the original run passed on its first official run. Gates are cumulative (`make gate-6` runs all of them) and start from an empty volume.
 
 | Gate | Result | What ran |
 |---|---|---|
@@ -15,7 +15,8 @@ Every gate passed on its first official run. Gates are cumulative (`make gate-4`
 | M4 Actions | passed | 21 checks: `mailer` sends to the mail sink with the right recipient; every direct read by `mailer` is a mask, also with a valid token; roles without the action get `HSH006` |
 | M5 Interfaces | no gate | `crypt.RemoteProvider` stub, `policy.Approver` hook called once per `SEND_MAIL` statement |
 | Final review | passed | 411 black-box probes (`test/security/review`) plus `TestReview*` unit tests, run at the end of gate-4 |
-| Gate 5 Hardened deployment | passed | Added after the run above. Gates 0–4 re-run against the least-privilege backend account and the hardened container; then container settings, `hushsql check` and start-up refusals, MySQL's own refusals for the backend account, and 15 black-box cases (`test/security/prod`, about 200 statements, each as four users through the text and the prepared path). Extended since with TLS on both sides, password verifiers, resource limits, protocol commands, metrics, certificate reload and graceful shutdown (D100–D139): every suite of gates 0–4 now connects over TLS and verifies the server certificate, and `test/security/prod` has 41 cases |
+| Gate 5 Hardened deployment | passed | Added after the run above. Gates 0–4 re-run against the least-privilege backend account and the hardened container; then container settings, `hushsql check` and start-up refusals, MySQL's own refusals for the backend account, and 15 black-box cases (`test/security/prod`, about 200 statements, each as four users through the text and the prepared path). Extended since with TLS on both sides, password verifiers, resource limits, protocol commands, metrics, certificate reload and graceful shutdown (D100–D139): every suite of gates 0–4 now connects over TLS and verifies the server certificate. Since gate 6 the deployment under test also has the token rules (`require_tbl`, audience, issuer, 15-minute lifetime, revocation list, second key), a keyed audit chain with `sync: always` and `on_failure: reject` (D140–D147); `test/security/prod` has 62 cases, and the gate script checks the audit chain against a missing or wrong key, a deleted tail, a replaced log (external anchor), rotation by `mv` + SIGHUP and a log that cannot grow |
+| Gate 6 Key rotation and deployment kit | passed | Added after gate 5. `hushsql rotate` end to end against MySQL 8.4 on its own schema: one key, then a ring with key 2 current (old rows readable and found, enforce mode keeps the learned shapes), `-status`, `-dry-run`, a run with a duplicate, a damaged value and a concurrent proxy write (exit 1, two rows reported, the rest under key 2), a second run to exit 0, the old key removed; byte search of the tool's output and the logs; then `docker compose config` and `hushsql check` on `deploy/production` |
 
 ## Final review findings (all fixed, details in `REVIEW-NOTES.md`)
 
@@ -35,11 +36,11 @@ Every gate passed on its first official run. Gates are cumulative (`make gate-4`
   - The deny list is enforced on the TiDB parser's reading of a statement (see "Parser differential"). MySQL's grants are the second line: with them alone, without the server's deny list, a session can still list and kill its siblings (gate 5 shows this on direct connections).
   - The grant check runs once, at start. Privileges granted to the account later are not noticed until the next start.
   - `allow_privileged_account: true` turns the start-up check off; the deny list still applies.
-- **Tokens without `tbl`** reveal the matching subject in every protected table. No policy setting makes the claim mandatory. There is no revocation and no audience claim.
-- **Audit chain is unkeyed.** Editing a line is detected; rewriting the whole file or truncating its tail is not. An audit append that fails after a write returns an error, but the write stays committed. Backend errors on protected statements are not audited.
+- **Subject tokens.** `require_tbl`, `audience`, `issuer`, `max_lifetime`, a revocation list and a second verification key exist and are on in `deploy/` (D59–D62, D140). All are off by default: without `require_tbl` a token without `tbl` reveals the matching subject in every protected table. Revocation is a local file the operator has to distribute; a jti or subject is refused within about a second of the file changing, and while the file is missing every token is refused.
+- **Audit chain.** Unkeyed by default: then editing a line is detected, rewriting the whole file is not. With `audit.key` (on in `deploy/`) lines carry an HMAC, the head file shows a cut tail, and an anchor stored elsewhere (`audit head`) shows a log replaced together with its head (D64–D69). What remains: whoever holds the audit key and both files can still rewrite them, so the key and the anchors belong on another host. With `on_failure: reject` no statement on a protected table runs without its `attempt` entry; if only the outcome entry cannot be written the statement has run and the client gets the same `audit log unavailable` error as for a statement that did not run (D72, D147). Backend errors are audited by code only. `rotate` writes its entries to a chain of its own (D150).
 - **Parser differential.** Classification uses the TiDB parser; MySQL executes. Version comments, risky `sql_mode` values and non-UTF-8/latin1 client character sets are rejected to close the known differences, and protected statements are sent re-serialized. A remaining difference could let a pass-through statement read ciphertext or write an unencrypted value into a sensitive column, or get past the `HSH007` deny list (the backend account's grants would still apply). It cannot reveal plaintext, because the backend never holds any.
 - **Schema metadata is visible**: `SHOW CREATE TABLE`, `information_schema` and `COM_FIELD_LIST` show `VARBINARY` columns and `__bidx` names.
-- **Single key version.** The file provider has key id 1 only. Blind indexes use the current key, so key rotation would need a re-index. No rotation tooling.
+- **Key rotation.** A key ring and `hushsql rotate` exist (D88–D99) and gate 6 runs them against MySQL. What remains: from the moment `current` changes until `rotate` exits 0, a `UNIQUE` index on a sensitive column does not see values still indexed under the old key, so a duplicate can be inserted (D94, D151); `rotate` reports that row and leaves it for the operator. The ring is read at start only. `rotate` orders its scan by subject and ciphertext, which needs an index on the subject column to be fast on large tables; it was run on tables of tens of rows only. Removing a key before `rotate -status` shows nothing under it masks those rows for everyone.
 - **Resource limits** (closed in gate 5, D118–D127): connections in total and per user, handshake and idle timeouts, packet and statement size, prepared statements per session, parameters and IN-list length on protected tables, result rows and bytes, `SEND_MAIL` variables, the learn-mode shape registry and statement time all have limits that are on by default; over the limit a client gets `HSH008` (or MySQL's 1040 / 1153). What remains:
   - Results are still buffered whole in proxy memory, now up to `max_result_bytes` (64 MiB) per statement in progress; with `max_connections` 200 that is the worst case to size memory for. There is no streaming.
   - The packet limit is checked on declared lengths before a body is read, but one protocol packet carries up to 16 MiB - 1, so with the default limit that much is buffered before a longer statement is refused. `max_query_bytes` and `max_result_rows` are checked after the data is in memory.
@@ -54,10 +55,10 @@ Every gate passed on its first official run. Gates are cumulative (`make gate-4`
   - The metrics listener is plain HTTP without authentication.
 - **Protocol limits.** `COM_RESET_CONNECTION` and `COM_CHANGE_USER` work (D117, D128), `CLIENT_FOUND_ROWS` is relayed (D129). The OK-packet info string is relayed only for statements that touch no protected table and only to clients that set `CLIENT_SESSION_TRACK` (D130); common drivers that do not set it see an empty info string. Server-side cursors are off. `SHOW WARNINGS` is empty after a warning on a protected table.
 - **Feature limits on protected tables** (rejected, by design of this run): JOINs or subqueries that touch a sensitive column, `INSERT … SELECT`, `ON DUPLICATE KEY UPDATE`, `REPLACE`, `INSERT IGNORE`, sensitive columns other than `VARCHAR`/`CHAR`, `ALTER` of sensitive columns, stored routines and triggers.
-- **Budgets** are per role, not per user or token; one busy session can use up the role's minute.
+- **Budgets** are per role by default, so one busy session can use up the role's minute; `budget_scope: user | session` gives each login user or connection its own counter (D63). There is no per-token budget.
 - **String subjects** are length-checked but not character-set-checked.
 - **With no protected tables** there are no shapes and no audit. The deny list and the parser rules still apply (D82), so statements the parser does not understand are rejected in this mode too.
-- **Container.** Closed in gate 5: non-root, read-only root file system, no capabilities, `scratch` image (D85). The compose file runs the server as the invoking user so that it can read the host's mode-600 key files; a deployment should use a dedicated user and a secret store. The backend and user passwords are plain text in the policy file (or its environment).
+- **Container.** Closed in gate 5: non-root, read-only root file system, no capabilities, `scratch` image (D85). The compose file runs the server as the invoking user so that it can read the host's mode-600 key files; a deployment should use a dedicated user and a secret store (`deploy/production` runs as uid 65532 with key files as compose secrets). The backend password is plain text in the policy file or its environment; user passwords are stored as verifiers.
 - **Stricter than before.** `USE information_schema` (and the other system schemas) is rejected, as are `SHOW PLUGINS`, `SHOW OPEN TABLES`, `SHOW GRANTS FOR <other>`, `LOAD_FILE()` and statement kinds outside the allowed list; `information_schema` tables outside the metadata list are not readable. A table named `processlist` cannot be used without a schema qualifier.
 - **TiDB parser is pinned** to a September 2026 commit, because newer ones need Go 1.27.
 
@@ -71,7 +72,7 @@ Every gate passed on its first official run. Gates are cumulative (`make gate-4`
 
 ## Decisions
 
-All design decisions are in `DECISIONS.md` (D01–D58), one line each. The ones that shape the system most:
+All design decisions are in `DECISIONS.md` (D01–D156), one line each. The ones that shape the system most:
 
 - Libraries: `go-mysql-org/go-mysql` v1.17.0 for both the server and the backend client, the TiDB parser, Go stdlib plus `golang.org/x/crypto` for cryptography, a hand-parsed JWT with `crypto/ed25519`.
 - One dedicated backend connection per client session, which covers transaction pinning and session state.
@@ -92,9 +93,9 @@ All design decisions are in `DECISIONS.md` (D01–D58), one line each. The ones 
 ## Next steps
 
 1. Done in gate 5: least-privilege backend account and a deny list for administrative statements and system schemas. Still open: per-role backend accounts, so that MySQL separates roles.
-2. Mandatory `tbl` (or audience) claim by policy, token revocation, per-user budgets.
-3. Keyed audit chain (HMAC with a key outside the log host) and external anchoring.
-4. Key rotation: several key ids in the file provider, re-encrypt and re-index tooling, then the remote `KeyProvider`.
+2. Done: mandatory `tbl`, audience, issuer, lifetime limit, revocation list, per-user and per-session budgets. Still open: a revocation source other than a local file, per-token budgets.
+3. Done: keyed audit chain, head file, external anchors. Still open: shipping the log and its anchors off the host automatically.
+4. Done: key ring, `hushsql rotate`, gate 6. Still open: uniqueness across key ids during a rotation, the remote `KeyProvider`.
 5. Done in gate 5: TLS for clients and for the backend connection, password verifiers, login lockout. Still open: mapping client certificates to users, authentication for the metrics listener.
 6. Done in gate 5: resource limits. Still open: streaming of results, per-role limits.
 7. Wider SQL support on protected tables (JOINs on non-sensitive columns already pass; `ON DUPLICATE KEY UPDATE` and `INSERT … SELECT` are the most likely to be missed by real apps).

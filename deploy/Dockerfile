@@ -1,13 +1,20 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.26 AS build
+# Pinned by digest (multi-arch index); Dependabot proposes updates.
+# The compiler runs on the build machine and cross-compiles: no emulation for other platforms.
+FROM --platform=$BUILDPLATFORM golang:1.26@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f AS build
+ARG TARGETOS
+ARG TARGETARCH
 ARG HUSH_UID=65532
 ARG HUSH_GID=65532
+# Shown by "hushsql version" and in the start-up log line.
+ARG VERSION=dev
+ARG COMMIT=
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 go build -trimpath -o /out/hushsql ./cmd/hushsql
+    CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" -o /out/hushsql ./cmd/hushsql
 # A new volume mounted here takes this owner and mode, so the server can write to it.
 RUN install -d -m 0700 -o ${HUSH_UID} -g ${HUSH_GID} /out/data
 

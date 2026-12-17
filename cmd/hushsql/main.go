@@ -44,6 +44,8 @@ func main() {
 		rotateCmd(args)
 	case "passwd":
 		passwdCmd(args)
+	case "version":
+		versionCmd()
 	default:
 		usage()
 	}
@@ -54,7 +56,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintf(os.Stderr, "usage: hushsql [serve] -config <path> | hushsql keygen <path> | "+startupUsage+" | "+auditUsage+" | "+rotateUsage+" | "+prodUsage+"\n")
+	fmt.Fprintf(os.Stderr, "usage: hushsql [serve] -config <path> | hushsql keygen <path> | "+startupUsage+" | "+auditUsage+" | "+rotateUsage+" | "+prodUsage+" | hushsql version\n")
 	os.Exit(2)
 }
 
@@ -69,6 +71,7 @@ func serve(args []string) error {
 		return err
 	}
 	setupLog(pol.Log)
+	slog.Info("hushsql starting", "version", version, "commit", buildCommit())
 	if err := verifyBackend(pol, bcfg); err != nil {
 		return err
 	}

@@ -71,6 +71,10 @@ func checkCmd(args []string) {
 		}
 	}
 	if err == nil {
+		// The log itself is not opened: check must not write.
+		_, err = auditKey(pol)
+	}
+	if err == nil {
 		// Loads the certificate, key and client CA exactly as serve does.
 		if _, werr := wire.New(pol, backend.NewPool(backend.Config{}), nil); werr != nil {
 			err = werr

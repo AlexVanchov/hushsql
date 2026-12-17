@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 export HUSH_UID="${HUSH_UID:-$(id -u)}" HUSH_GID="${HUSH_GID:-$(id -g)}"
 C="docker compose -f deploy/docker-compose.yml"
 $C --profile test down -v --remove-orphans >/dev/null 2>&1 || true
-scripts/gen-keys.sh
+HUSH_RESET_REVOCATIONS=1 scripts/gen-keys.sh
 go build ./...
 go vet ./...
 $C build

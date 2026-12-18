@@ -48,7 +48,7 @@ type SchemaFunc func(schema, table string) ([]Column, error)
 type Action int
 
 const (
-	ActionPass    Action = iota // send the client's bytes unchanged
+	ActionPass    Action = iota // send Plan.Pass
 	ActionReject                // answer with Plan.Reject
 	ActionRewrite               // execute the plan
 	ActionToken                 // SET @subject_token: handled by the proxy, never forwarded
@@ -81,6 +81,9 @@ type Plan struct {
 	Tables    []string // protected tables touched (policy names)
 	Sensitive []string // "table.column" of sensitive columns touched
 	DDL       bool     // invalidates cached schemas
+
+	// Pass is rebuilt from the parser's tokens, never the client's bytes (D184).
+	Pass string
 
 	Stmt   *Stmt // single backend statement (select, delete, plain update, DDL)
 	Insert *InsertPlan

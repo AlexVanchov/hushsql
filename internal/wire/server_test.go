@@ -25,8 +25,12 @@ type fakeBackend struct {
 	queries []string
 	dbs     []string
 	caps    []uint32 // client capability flags of each backend login
+	sqlMode string   // the session's sql_mode; empty: MySQL's default
 	stop    func()
 }
+
+// modeQuery is how the server reads a backend session's sql_mode.
+const modeQuery = "SELECT @@SESSION.sql_mode"
 
 func (f *fakeBackend) log(q string) {
 	f.mu.Lock()
@@ -105,6 +109,18 @@ func (h *fakeHandler) HandleQuery(q string) (*mysql.Result, error) {
 		h.c.ClearInTransaction()
 	case strings.HasPrefix(q, "SELECT slow"):
 		time.Sleep(3 * time.Second)
+	case q == modeQuery:
+		h.f.mu.Lock()
+		mode := h.f.sqlMode
+		h.f.mu.Unlock()
+		if mode == "" {
+			mode = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"
+		}
+		rs, err := mysql.BuildSimpleResultset([]string{"@@SESSION.sql_mode"}, [][]any{{mode}}, false)
+		if err != nil {
+			return nil, err
+		}
+		return mysql.NewResult(rs), nil
 	case q == "SELECT DATABASE()":
 		h.f.mu.Lock()
 		var db any

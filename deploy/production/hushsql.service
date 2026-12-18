@@ -9,6 +9,7 @@
 #   /etc/hushsql/hushsql.env    the HUSHSQL_* variables of deploy/production/env.example, mode 0600, owner root
 #                               (no quotes needed here: systemd does not expand "$" in this file)
 #   key files in /etc/hushsql/secrets: owner hushsql, mode 0600
+#   /etc/hushsql/revocation/revoked.txt: owner hushsql, mode 0600 (refused when group or others can write it)
 [Unit]
 Description=HushSQL MySQL proxy
 Documentation=https://github.com/AlexVanchov/hushsql

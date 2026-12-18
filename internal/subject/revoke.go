@@ -12,7 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
+
+	"github.com/AlexVanchov/hushsql/internal/fsafe"
 )
 
 // maxRevokedFileSize bounds the revocation file; a larger one fails closed.
@@ -39,17 +40,25 @@ type revocations struct {
 // A list that is still being written, or was cut short, does not have it.
 const endPrefix = "#end"
 
-// listable reports whether s can follow "sub:" on a line of the file.
-func listable(s string) bool {
-	return s == strings.TrimSpace(s) && strings.IndexFunc(s, unicode.IsControl) < 0
+// A byte order mark or zero-width character makes an entry that matches no token.
+func printable(s string, space bool) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c > 0x7e || c < 0x20 || (c == ' ' && (!space || i == 0 || i == len(s)-1)) {
+			return false
+		}
+	}
+	return true
 }
+
+// listable reports whether s can follow "sub:" on a line of the file.
+func listable(s string) bool { return printable(s, true) }
 
 // listableJti reports whether s can be a line of the file on its own.
 func listableJti(s string) bool {
 	if s == "" || s[0] == '#' || (len(s) >= len(subPrefix) && strings.EqualFold(s[:len(subPrefix)], subPrefix)) {
 		return false
 	}
-	return strings.IndexFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) < 0
+	return printable(s, false)
 }
 
 // lineError names a line, never its content.
@@ -96,7 +105,7 @@ func (r *revocations) load() {
 func (r *revocations) refresh() {
 	fi, err := os.Stat(r.path)
 	if err == nil && r.ok && r.info != nil && os.SameFile(fi, r.info) &&
-		fi.ModTime().Equal(r.info.ModTime()) && fi.Size() == r.info.Size() {
+		fi.ModTime().Equal(r.info.ModTime()) && fi.Size() == r.info.Size() && fi.Mode() == r.info.Mode() {
 		return
 	}
 	r.note(r.loadLocked())
@@ -119,18 +128,12 @@ func (r *revocations) note(err error) {
 
 func (r *revocations) loadLocked() error {
 	r.ok = false
-	f, err := os.Open(r.path)
+	// Whoever can write the list can empty it; a FIFO here would hold the lock of every check.
+	f, fi, err := fsafe.Open(r.path, 0o022)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !fi.Mode().IsRegular() {
-		return errors.New("not a regular file")
-	}
 	data, err := io.ReadAll(io.LimitReader(f, maxRevokedFileSize+1))
 	if err != nil {
 		return err
@@ -144,6 +147,10 @@ func (r *revocations) loadLocked() error {
 	entries, ended := 0, false
 	for n := 1; sc.Scan(); n++ {
 		line := strings.TrimSuffix(sc.Text(), "\r")
+		// Comments too: one rule for every byte of the file.
+		if !printable(strings.ReplaceAll(line, " ", ""), false) {
+			return lineError(n, "character outside printable ASCII")
+		}
 		switch {
 		case line == "":
 		case ended:
@@ -185,10 +192,10 @@ func (r *revocations) loadLocked() error {
 	return nil
 }
 
-// endCount reads "#end <decimal>"; no sign, no padding.
+// endCount reads "#end <decimal>"; no sign, no padding, no leading zero.
 func endCount(line string) (int, bool) {
 	d := strings.TrimPrefix(line, endPrefix+" ")
-	if d == line || d == "" || len(d) > 9 {
+	if d == line || d == "" || len(d) > 9 || (d[0] == '0' && len(d) > 1) {
 		return 0, false
 	}
 	for i := 0; i < len(d); i++ {

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/AlexVanchov/hushsql/internal/policy"
 )
@@ -100,7 +101,7 @@ func TestSendHappyPath(t *testing.T) {
 	if !m.HasTemplate("welcome") || m.HasTemplate("nope") {
 		t.Fatal("HasTemplate wrong")
 	}
-	if err := m.Send("ada@example.test", "welcome", map[string]string{"name": "Ada"}); err != nil {
+	if err := m.Send(time.Time{}, "ada@example.test", "welcome", map[string]string{"name": "Ada"}); err != nil {
 		t.Fatal(err)
 	}
 	cp.mu.Lock()
@@ -126,7 +127,7 @@ func TestSendRejectsBadRecipients(t *testing.T) {
 	bad := []string{"", "a@b.test\r\nBcc: x@evil.test", "a@b.test\nRCPT TO:<x@evil.test>", "a@b.test\x00", "a @b.test",
 		"Ada <a@b.test>", "<a@b.test>", "a@b.test, c@d.test", "a@b.test;c@d.test", "no-at-sign", "\"a b\"@b.test", " a@b.test"}
 	for _, to := range bad {
-		err := m.Send(to, "welcome", nil)
+		err := m.Send(time.Time{}, to, "welcome", nil)
 		if err == nil {
 			t.Errorf("accepted %q", to)
 		} else if strings.Contains(err.Error(), "b.test") {
@@ -142,7 +143,7 @@ func TestSendRejectsHeaderInjectionInVars(t *testing.T) {
 	host, cp := fakeSMTP(t)
 	m := newTestMailer(t, host)
 	for _, v := range []string{"X\r\nBcc: evil@evil.test", "X\nBcc: evil@evil.test", "X\rBcc: e"} {
-		if err := m.Send("a@b.test", "welcome", map[string]string{"name": v}); err == nil {
+		if err := m.Send(time.Time{}, "a@b.test", "welcome", map[string]string{"name": v}); err == nil {
 			t.Errorf("accepted subject injection %q", v)
 		}
 	}
@@ -155,7 +156,7 @@ func TestBodyNewlinesCannotAddHeaders(t *testing.T) {
 	host, cp := fakeSMTP(t)
 	m, _ := NewMailer(policy.SMTP{Host: host, From: "noreply@hushsql.test", Templates: map[string]*policy.Template{
 		"t": {Subject: "S", Body: "{{x}}"}}})
-	if err := m.Send("a@b.test", "t", map[string]string{"x": "hi\r\nBcc: evil@evil.test\r\n.\r\nQUIT"}); err != nil {
+	if err := m.Send(time.Time{}, "a@b.test", "t", map[string]string{"x": "hi\r\nBcc: evil@evil.test\r\n.\r\nQUIT"}); err != nil {
 		t.Fatal(err)
 	}
 	cp.mu.Lock()
@@ -169,7 +170,7 @@ func TestBodyNewlinesCannotAddHeaders(t *testing.T) {
 func TestUnknownTemplate(t *testing.T) {
 	host, cp := fakeSMTP(t)
 	m := newTestMailer(t, host)
-	if err := m.Send("a@b.test", "nope", nil); err == nil {
+	if err := m.Send(time.Time{}, "a@b.test", "nope", nil); err == nil {
 		t.Fatal("unknown template accepted")
 	}
 	if cp.n != 0 {
@@ -182,7 +183,7 @@ func TestUnreachableHostErrorHasNoAddress(t *testing.T) {
 	addr := ln.Addr().String()
 	ln.Close()
 	m := newTestMailer(t, addr)
-	err := m.Send("secret.person@example.test", "welcome", map[string]string{"name": "Zed"})
+	err := m.Send(time.Time{}, "secret.person@example.test", "welcome", map[string]string{"name": "Zed"})
 	if err == nil {
 		t.Fatal("expected error")
 	}

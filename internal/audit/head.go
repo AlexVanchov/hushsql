@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"syscall"
 )
 
 // The head file is one line, padded with spaces to headSize bytes so that
@@ -77,7 +78,8 @@ func (l *Log) writeHead(seq uint64, hash string) error {
 // crash during creation leaves). With keys the head must carry a valid MAC;
 // without, it must be unkeyed.
 func readHead(path string, keys *chainKeys) (*head, error) {
-	f, err := os.Open(path)
+	// Without blocking: a FIFO here must not hang the start.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -85,6 +87,9 @@ func readHead(path string, keys *chainKeys) (*head, error) {
 		return nil, err
 	}
 	defer f.Close()
+	if err := regular(f); err != nil {
+		return nil, fmt.Errorf("head file %s: %w", path, err)
+	}
 	data, err := io.ReadAll(io.LimitReader(f, headSize+1))
 	if err != nil {
 		return nil, err

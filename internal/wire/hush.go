@@ -39,7 +39,8 @@ const (
 
 // Mailer sends SEND_MAIL messages (D41); *actions.Mailer implements it.
 type Mailer interface {
-	Send(to, template string, vars map[string]string) error
+	// Send delivers one message, giving up at deadline (zero: none).
+	Send(deadline time.Time, to, template string, vars map[string]string) error
 	HasTemplate(name string) bool
 }
 
@@ -105,6 +106,8 @@ type hushEngine struct {
 type mailRun struct {
 	vars   []map[string]string // per result column
 	failed bool
+	// The backend deadline does not cover deliveries.
+	deadline time.Time
 }
 
 // revealStats describe the reveal decisions of the running statement.
@@ -349,6 +352,11 @@ func (e *hushEngine) startMail(plan *sqlx.Plan, res *sqlx.Result, args []any) er
 		}
 		run.vars[i] = vars
 	}
+	limit := time.Duration(e.sh.lim.StatementTimeout)
+	if limit <= 0 {
+		limit = time.Duration(policy.DefaultLimits().StatementTimeout)
+	}
+	run.deadline = time.Now().Add(limit)
 	e.mail = run
 	return nil
 }
@@ -416,9 +424,9 @@ func mailVars(v *sqlx.Value, args []any) (map[string]string, error) {
 // message; the plaintext never leaves this function.
 func (e *hushEngine) sendCell(col *sqlx.Sensitive, act *sqlx.MailAction, i int, subject string, c cell) string {
 	m := e.sh.opt.Mailer
-	if m != nil && e.mail != nil && !c.null && len(c.val) > 0 && subject != "" {
+	if m != nil && e.mail != nil && !c.null && len(c.val) > 0 && subject != "" && time.Now().Before(e.mail.deadline) {
 		if pt, err := e.sh.cr.Decrypt(col.Table, col.Column, subject, c.val); err == nil {
-			if m.Send(string(pt), act.Template, e.mail.vars[i]) == nil {
+			if m.Send(e.mail.deadline, string(pt), act.Template, e.mail.vars[i]) == nil {
 				return mailQueued
 			}
 		}
@@ -535,7 +543,7 @@ func (e *hushEngine) Query(sql string) (*mysql.Result, error) {
 	case sqlx.ActionToken:
 		return e.setToken(plan, nil)
 	case sqlx.ActionPass:
-		r, err := e.be.Execute(sql)
+		r, err := e.be.Execute(plan.Pass)
 		e.after(plan)
 		return r, err
 	}
@@ -602,7 +610,7 @@ func (e *hushEngine) Prepare(sql string) (*Prepared, error) {
 		return nil, err
 	}
 	if plan.Action == sqlx.ActionPass {
-		return (&passThrough{be: e.be}).Prepare(sql)
+		return (&passThrough{be: e.be}).Prepare(plan.Pass)
 	}
 	h := &hushStmt{sql: sql, plan: plan, gen: e.sh.gen.Load()}
 	p := &Prepared{Params: plan.Params, Handle: h}

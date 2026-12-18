@@ -572,9 +572,15 @@ func TestConnectionLimits(t *testing.T) {
 	if errCode(err) != mysql.ER_CON_COUNT_ERROR || !strings.Contains(err.Error(), "HSH008") || !strings.Contains(err.Error(), "for this user") {
 		t.Fatalf("per-user limit: %v", err)
 	}
-	o, err := p.connect("other", testPassword)
-	if err != nil {
-		t.Fatalf("another user below the total: %v", err)
+	// The refused session gives its slot back a moment after its error.
+	var o *client.Conn
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if o, err = p.connect("other", testPassword); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("another user below the total: %v", err)
+		}
 	}
 	defer o.Close()
 	// Fourth connection: refused before the handshake.

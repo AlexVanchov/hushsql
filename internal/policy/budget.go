@@ -56,7 +56,7 @@ func (b *Budgets) TakeFor(role, user string, session uint32) bool {
 		b.window = w
 		clear(b.used)
 	}
-	// NUL cannot occur in a YAML key, so scoped keys never collide with a role.
+	// Names hold no NUL (refused at load), so scoped keys never collide with a role.
 	key := role
 	switch b.scopes[role] {
 	case BudgetScopeUser:

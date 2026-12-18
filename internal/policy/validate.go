@@ -128,6 +128,14 @@ func (p *Policy) Validate() error {
 			return fmt.Errorf("policy: %s: %w", f.what, err)
 		}
 	}
+	if path := p.SubjectTokens.RevokedFile; path != "" {
+		// Not a secret, so it may be readable; whoever can write it can empty it.
+		f, _, err := fsafe.Open(path, 0o022)
+		if err != nil {
+			return fmt.Errorf("policy: subject_tokens.revoked_file: %w", err)
+		}
+		f.Close()
+	}
 	return nil
 }
 

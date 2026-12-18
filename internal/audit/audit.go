@@ -240,6 +240,10 @@ func OpenOptions(path string, opt Options) (*Log, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := regular(f); err != nil {
+		f.Close()
+		return refuse(err)
+	}
 	st := newState(keys)
 	if hd != nil {
 		st.watch(hd.Seq)
@@ -278,6 +282,18 @@ func OpenOptions(path string, opt Options) (*Log, error) {
 		go l.syncLoop(l.stop)
 	}
 	return l, nil
+}
+
+// A FIFO or device would take the entries and keep none.
+func regular(f *os.File) error {
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return errors.New("not a regular file")
+	}
+	return nil
 }
 
 // Append writes one line with a single write call, then the head file. On
@@ -382,6 +398,10 @@ func (l *Log) Reopen() error {
 	}
 	if os.SameFile(oldInfo, fi) {
 		return nf.Close()
+	}
+	if !fi.Mode().IsRegular() {
+		nf.Close()
+		return errors.New("audit: reopen: the log path is not a regular file; still writing to the previous file")
 	}
 	if fi.Size() != 0 {
 		nf.Close()

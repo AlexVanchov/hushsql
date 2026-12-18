@@ -15,7 +15,9 @@ Contents: [Prerequisites](#prerequisites) · [Backend account](#backend-account)
 - The binary: `go build ./cmd/hushsql` with Go 1.26, or `make image`, or the artefacts the release workflow builds for a `v*` tag (binaries with `SHA256SUMS`, and an image at `ghcr.io/alexvanchov/hushsql:<tag>`). Pin an image by digest.
 - Clients that connect with TLS and verify the proxy's certificate and host name. Every MySQL driver the gates use can do this (Go `go-sql-driver/mysql`, PHP PDO, Node `mysql2`, Laravel).
 
-The proxy accepts the client character sets `utf8mb4`, `utf8`, `utf8mb3`, `latin1`, `ascii` and `binary`, and rejects `sql_mode` values that change how SQL text is read (`ANSI_QUOTES`, `NO_BACKSLASH_ESCAPES`, `PIPES_AS_CONCAT`, `ANSI`, `HIGH_NOT_PRECEDENCE`). `SET` accepts a fixed list of session variables (`../DECISIONS.md` D160). Run your application's test suite through the proxy before you rely on it.
+The proxy accepts the client character sets `utf8mb4`, `utf8`, `utf8mb3`, `latin1`, `ascii` and `binary`, and accepts only `sql_mode` values that do not change how SQL text is read: the empty value, `DEFAULT`, and lists of `ALLOW_INVALID_DATES`, `ERROR_FOR_DIVISION_BY_ZERO`, `NO_AUTO_VALUE_ON_ZERO`, `NO_DIR_IN_CREATE`, `NO_ENGINE_SUBSTITUTION`, `NO_UNSIGNED_SUBTRACTION`, `NO_ZERO_DATE`, `NO_ZERO_IN_DATE`, `ONLY_FULL_GROUP_BY`, `PAD_CHAR_TO_FULL_LENGTH`, `STRICT_ALL_TABLES`, `STRICT_TRANS_TABLES`, `TIME_TRUNCATE_FRACTIONAL` and `TRADITIONAL`. Any other value is `HSH004`, among them `ANSI_QUOTES`, `NO_BACKSLASH_ESCAPES`, `PIPES_AS_CONCAT`, `ANSI`, `HIGH_NOT_PRECEDENCE`, `IGNORE_SPACE` and `REAL_AS_FLOAT`. The backend's own global `sql_mode` must be made of the same flags: the proxy reads it when a session opens and refuses the session otherwise (`HSH004: the backend's sql_mode is not supported`, and one error line in the log). MySQL 8.4's default passes.
+
+Statement text. The proxy sends MySQL the statement as its parser read it: comments are left out (optimizer hints `/*+ ... */` stay), white space other than space, tab and line breaks becomes a space, and `1--1` is sent as `1- -1`. The rest of the text is unchanged, so column names of expressions without an alias are what MySQL gives for the same text. A statement with a NUL byte, a control character or a non-ASCII character outside a quoted string or name is `HSH004`. `SET` accepts a fixed list of session variables (`../DECISIONS.md` D160). Run your application's test suite through the proxy before you rely on it.
 
 ## Backend account
 
@@ -49,7 +51,7 @@ The check runs once, at start. A privilege granted later is not noticed until th
 
 `hushsql keygen <path>` writes 32 random bytes, hex-encoded, with mode 600, and fails if the file exists. The audit key must not be the master key: the server compares paths and bytes and refuses to start.
 
-File modes. The server refuses to start when one of these files is not a regular file or has any permission bit for group or others (use mode 600 or 400, owned by the user the server runs as): master key files, token public keys, the audit key, the TLS certificate and key, `tls.client_ca`, `backend.tls.ca`. The policy file must not be writable by group or others. It must not be readable by them either when a password or password verifier is written into it instead of coming from `${ENV}`. In the compose kit every file in `./secrets` is owned by uid 65532 with mode 600.
+File modes. The server refuses to start when one of these files is not a regular file or has any permission bit for group or others (use mode 600 or 400): master key files, token public keys, the audit key, the TLS certificate and key, `tls.client_ca`, `backend.tls.ca`. Each must be owned by the user the server runs as, or by root: an owner can change the mode back. The policy file and `subject_tokens.revoked_file` must be regular files that group and others cannot write (640 or 644 is accepted, 660 is not); their owner is not checked. The mode is checked on the open file. Symbolic links are followed, because Kubernetes mounts secrets as links: the directory that holds a link must be as closed as the file. The audit log and its head file must be regular files. It must not be readable by them either when a password or password verifier is written into it instead of coming from `${ENV}`. In the compose kit every file in `./secrets` is owned by uid 65532 with mode 600.
 
 What to back up:
 
@@ -72,7 +74,7 @@ Clients must verify the certificate and the host name (`--ssl-mode=VERIFY_IDENTI
 
 Certificate reload. `SIGHUP` re-reads the certificate and the key (`systemctl reload hushsql`, or `docker compose kill -s HUP hushsql`). If the new pair does not load, the error is logged (`SIGHUP: TLS certificate not reloaded, the previous one stays in use`) and the old pair stays. `min_version`, `require` and `client_ca` change only at a restart. In the compose kit the certificate is a single-file secret mount: a file replaced by rename is not seen through such a mount, so restart the container after a renewal.
 
-Backend. `backend.tls.mode: verify` checks MySQL's certificate chain and host name against `backend.tls.ca`; `server_name` overrides the name to check, which defaults to the host in the DSN. `required` encrypts without verifying and logs a warning at start. `disabled` is refused unless `insecure.allow_plaintext_backend` is set. A certificate that does not verify ends the start at once. Create the backend account with `REQUIRE SSL` so that MySQL itself refuses it without TLS.
+Backend. `backend.tls.mode: verify` checks MySQL's certificate chain and host name against `backend.tls.ca`; `server_name` overrides the name to check, which defaults to the host in the DSN. `required` encrypts without verifying: it is refused unless `insecure.allow_unverified_backend` is set, and then logged as a warning at start. `disabled` is refused unless `insecure.allow_plaintext_backend` is set. A certificate that does not verify ends the start at once. Create the backend account with `REQUIRE SSL` so that MySQL itself refuses it without TLS.
 
 ## Users and password verifiers
 
@@ -88,7 +90,7 @@ The password is never an argument and must have at least 12 characters. The outp
 - Users with `password_hash` can log in over TLS only. The server offers `caching_sha2_password` and checks the password against the verifier.
 - A plaintext `password:` is refused unless `insecure.allow_plaintext_passwords` is set. That switch is for tests.
 - The policy is read at start. Changing a user or a password takes a restart.
-- Failed logins are counted per source address (IPv4 address or IPv6 /64). After `auth.max_failures` failures within `auth.failure_window` the address gets error 1129 for `auth.lockout`, also with the right password. Clients behind one NAT address share the counter. Each failure is logged with user name and source, never the password.
+- Failed logins are counted per source address (IPv4 address or IPv6 /64; a link-local IPv6 address per /64 and interface). After `auth.max_failures` failures within `auth.failure_window` the address gets error 1129 for `auth.lockout`, also with the right password. Clients behind one NAT address share the counter. Each failure is logged with user name and source, never the password.
 
 ## Policy file reference
 
@@ -137,6 +139,8 @@ Switches for tests. Each one in use is logged as a warning at start. Without the
 | `allow_plaintext_backend` | `false` | Start with `backend.tls.mode: disabled`. |
 | `allow_plaintext_passwords` | `false` | Accept `users.<name>.password` (at least 12 characters). |
 | `allow_plaintext_smtp` | `false` | Start with `smtp.host` set and `smtp.tls: none` or absent. |
+| `allow_unverified_backend` | `false` | Start with `backend.tls.mode: required`: encrypted, the certificate not checked. |
+| `allow_no_lockout` | `false` | Start with `auth.max_failures` below zero: failed logins never lock an address out. |
 
 ### `keys`
 
@@ -223,7 +227,7 @@ Budgets count in fixed one-minute windows and are kept in memory: a restart, and
 | `ca` | the system roots | CA file the relay's certificate must chain to. Mode 600. |
 | `server_name` | the host in `host` | Name the relay's certificate must carry. |
 | `username`, `password` | none (no login) | Login sent with `AUTH PLAIN` after TLS is up. Both or neither; refused with `tls: none`. |
-| `timeout` | `10s` | For one delivery, from connect to `QUIT`. |
+| `timeout` | `10s` | For one delivery, from connect to the relay's answer to the message. A delivery also ends when the relay has sent 64 KiB of replies. |
 | `from` | none | Sender address. |
 | `templates.<name>.subject`, `.body` | none | Mail templates. `{{key}}` takes values from the caller's JSON argument, never from the column. |
 
@@ -242,6 +246,7 @@ All limits are on by default. `0` or absent means the default. A negative count 
 | `max_connections` | `200` | Client connections in total. Over it: error 1040 before the handshake. |
 | `max_user_connections` | `100` | Connections per user. Checked after login. |
 | `max_unauthenticated_per_source` | `32` | Connections of one source address that have not logged in yet. |
+| `max_unauthenticated` | half of `max_connections` | Connections of all addresses together that have not logged in yet. Over it: error 1040 before the handshake. The other half stays with sessions that are logged in. |
 | `handshake_timeout` | `10s` | Accept to completed login. |
 | `idle_timeout` | `1h` | Session without a command. |
 | `client_write_timeout` | `1m` | Each write to a client that has stopped reading. |
@@ -262,7 +267,7 @@ All limits are on by default. `0` or absent means the default. A negative count 
 
 | Option | Default | Meaning |
 |---|---|---|
-| `max_failures` | `10` | Failed logins from one source address before the lockout. |
+| `max_failures` | `10` | Failed logins from one source address before the lockout. A negative value turns the lockout off and needs `insecure.allow_no_lockout`. |
 | `failure_window` | `1m` | Window in which they are counted. |
 | `lockout` | `1m` | How long the address is refused (error 1129). |
 
@@ -338,7 +343,7 @@ Format: a compact JWT of at most 8 KiB, signed with Ed25519.
 | `aud` | with `audience` | A string or an array of strings that contains the configured value. |
 | `iss` | with `issuer` | Equal to the configured value. |
 | `iat` | with `max_lifetime` | `0 ≤ iat ≤ now + 60s`, `iat < exp`, `exp − iat ≤ max_lifetime`. |
-| `jti` | with `revoked_file` | A non-empty string without white space or control characters that does not start with `#` or `sub:`. |
+| `jti` | with `revoked_file` | A non-empty string of printable ASCII characters without spaces that does not start with `#` or `sub:`. With `revoked_file`, `sub` must be printable ASCII too (spaces allowed inside): the list cannot name anything else. |
 
 Example payload for the kit's settings (`require_tbl`, audience, issuer, `max_lifetime: 15m`, `revoked_file`):
 
@@ -369,8 +374,9 @@ Rules for the issuer:
 
 - A line is a `jti`, or `sub:<id>` to refuse every token of that subject. Lines that start with `#` are comments. Blank lines are allowed.
 - The last line must be `#end <N>`, where N is the number of entry lines. Only blank lines may follow it. An empty list is the single line `#end 0`.
-- If the file is missing, larger than 16 MiB, has no end line, a wrong count or a malformed line (`sub: 7`, `SUB:7`, padding around a jti), the whole file is unreadable and **every token is refused** until a complete file is in place. The server does not start without the file. It logs `revoked_file unreadable, rejecting all subject tokens` once.
+- If the file is missing, larger than 16 MiB, is not a regular file, can be written by group or others, has no end line, a wrong or zero-padded count (`#end 02`), a malformed line (`sub: 7`, `SUB:7`, padding around a jti) or any byte outside printable ASCII (a byte order mark, an accented letter, a zero-width space, also in a comment), the whole file is unreadable and **every token is refused** until a complete file is in place. The server does not start without the file. It logs `revoked_file unreadable, rejecting all subject tokens` once.
 - Replace the file atomically. Write the complete new list to a file in the same directory, then rename it over the old one: `mv revoked.txt.new revoked.txt`. Never edit or append in place.
+- Write the new file with mode 600 or 640 (`umask 077` or `install -m 600`). With a umask of 002 a new file is group-writable and the list is refused. `hushsql check` reports a list the server would refuse.
 - In a container mount the directory, not the file. A single-file bind mount pins the old file, and a renamed list is never seen.
 - The server looks at the file at most once a second, when a token is checked, and on `SIGHUP`. A change takes effect within about a second, also for sessions that are already open.
 - An entry can be removed once its token has expired. A `sub:` entry refuses new tokens for that subject too, for as long as it is listed.
@@ -539,7 +545,7 @@ HushSQL has not been load-tested and there are no performance figures. What foll
 - **Logins.** At most four argon2 computations run at once, about 19 MiB each with the default parameters. A login that waits five seconds for a slot gets error 1040. After the first accepted login of a user, later logins with the same password skip argon2.
 - **Writes.** An `INSERT` without a subject value and an `UPDATE` that sets a sensitive column run row by row inside a transaction. Bulk writes to protected tables are slower than on MySQL directly.
 - **Lookups.** `WHERE col = ?` on a sensitive column uses the `__bidx` index. Under a key ring each value is looked up once per key.
-- **`SEND_MAIL`.** At most 100 messages per statement.
+- **`SEND_MAIL`.** At most 100 messages per statement, and the whole statement ends at `limits.statement_timeout`: rows not reached by then are `failed`. A recipient address must be ASCII. A message counts as sent when the relay has accepted it; an error at `QUIT` after that does not change the result.
 - **Instances.** Several proxy instances can share one MySQL. Budgets, lockout counters and audit logs are per instance; the shape registry and the revocation list are files you distribute.
 
 ## Incident response

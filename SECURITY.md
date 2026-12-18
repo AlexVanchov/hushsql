@@ -72,11 +72,11 @@ Can:
 
 Cannot:
 
-- get a sensitive value in plaintext, through any statement form the tests and the two reviews covered;
+- get a sensitive value in plaintext, through any statement form the tests and the three reviews covered;
 - reach `mysql`, `performance_schema`, `sys`, the process list, global variables or files on the MySQL host. The proxy rejects these (`HSH007`) and the backend account has no privilege for them;
 - in enforce mode, run a statement whose shape was not learned.
 
-All proxy sessions share one MySQL account. Their separation rests on the proxy's deny list and on that account's grants. The deny list depends on the TiDB parser reading a statement the way MySQL does; a difference between the two is the main risk class (`REPORT.md`, "Parser differential").
+All proxy sessions share one MySQL account. Their separation rests on the proxy's deny list and on that account's grants. The deny list depends on the TiDB parser reading a statement the way MySQL does; a difference between the two is the main risk class (`REPORT.md`, "Parser differential"). Statements that are passed through reach MySQL as text rebuilt from the parser's tokens, without comments, which removes the differences found so far; it does not prove there are no others.
 
 ### An attacker with a stolen subject token
 
@@ -90,7 +90,7 @@ An attacker with the issuer's signing key can mint a token for any subject. The 
 ### An attacker on the network
 
 - **Client to proxy.** TLS is required by default (TLS 1.2 or later). A client that stays in plaintext is refused before any credential is exchanged. The password travels inside TLS, so a client that does not verify the certificate can be tricked into sending its password, its tokens and its data to someone else.
-- **Proxy to MySQL.** With `backend.tls.mode: verify` the connection is encrypted and the server is authenticated. It carries ciphertext for sensitive values, and plaintext for everything else.
+- **Proxy to MySQL.** With `backend.tls.mode: verify` the connection is encrypted and the server is authenticated; `required` (encrypted, not authenticated) is refused without a test switch. It carries ciphertext for sensitive values, and plaintext for everything else.
 - **Proxy to mail relay.** With `smtp.tls: starttls` or `implicit` the relay's certificate is verified (TLS 1.2 or later) before a sender, recipient or login is sent, and there is no fallback to plain SMTP. The relay itself, and every hop after it, sees recipient addresses and mail content. `tls: none` needs `insecure.allow_plaintext_smtp`; whoever can read or change that traffic then sees both.
 - **Metrics listener.** Plain HTTP without authentication. It shows counters and role names, no values.
 - **Availability.** Connection, size, time and login limits are on by default. Results are buffered in memory up to the limits. An attacker who shares a source address with an application (NAT) can lock that address out by failing logins.

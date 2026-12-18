@@ -321,7 +321,7 @@ var adminAllowed = []string{
 func TestAdminDenyList(t *testing.T) {
 	empty := &policy.Policy{}
 	for _, q := range adminDenied {
-		r := Guard(q)
+		_, r := Guard(q)
 		if r == nil {
 			t.Errorf("Guard passed %q", q)
 			continue
@@ -339,7 +339,7 @@ func TestAdminDenyList(t *testing.T) {
 		}
 	}
 	for _, q := range adminAllowed {
-		if r := Guard(q); r != nil {
+		if _, r := Guard(q); r != nil {
 			t.Errorf("Guard rejected %q: %v", q, r)
 		}
 		if p, err := Classify(q, empty, nil); err != nil || p.Action != ActionPass {
@@ -365,7 +365,7 @@ func TestAdminCodes(t *testing.T) {
 		"SELECT * FROM mysql /* x */ . /* y */ user",
 		"SELECT/**/*/**/FROM/**/mysql.user",
 	} {
-		if r := Guard(q); r == nil || r.Code != CodeAdmin {
+		if _, r := Guard(q); r == nil || r.Code != CodeAdmin {
 			t.Errorf("Guard(%q) = %v, want %s", q, r, CodeAdmin)
 		}
 	}

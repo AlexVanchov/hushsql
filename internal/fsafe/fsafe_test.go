@@ -71,3 +71,29 @@ func TestOpenDenyWrite(t *testing.T) {
 		}
 	}
 }
+
+func TestThirdTrustedOwner(t *testing.T) {
+	for _, c := range []struct {
+		owner, euid uint32
+		want        bool
+	}{{1000, 1000, true}, {0, 1000, true}, {0, 0, true}, {1000, 0, false}, {1001, 1000, false}, {65532, 65532, true}} {
+		if got := trustedOwner(c.owner, c.euid); got != c.want {
+			t.Errorf("owner %d, server %d: %v", c.owner, c.euid, got)
+		}
+	}
+	// A file of this user passes; one of another user needs root to create.
+	p := filepath.Join(t.TempDir(), "k")
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadPrivate(p); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(p, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadPrivate(link); err != nil {
+		t.Errorf("through a symbolic link: %v", err)
+	}
+}

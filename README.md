@@ -121,7 +121,7 @@ The full list is in [REPORT.md](REPORT.md). The ones to know first:
 
 - No independent audit, and no production use so far.
 - All proxy sessions share one backend MySQL account. The deny list and the account's grants separate them; row-lock waits, global status counters and table statistics still show other sessions' activity in aggregate.
-- Statements are classified with the TiDB parser and executed by MySQL. A statement the two read differently is the main risk class; one such case was found and closed in the second review.
+- Statements are classified with the TiDB parser and executed by MySQL. A statement the two read differently is the main risk class; the second and the third review each found and closed one such case. Statements now reach MySQL rebuilt from the parser's tokens, without comments.
 - Results are buffered in memory, not streamed (bounded by `max_result_bytes`).
 - There is no tool that encrypts existing plaintext rows. A column becomes sensitive when its table is created through the proxy (see `docs/OPERATIONS.md`, "Migrating an existing table").
 - During a master-key rotation a `UNIQUE` index on a sensitive column does not see values still under the old key.

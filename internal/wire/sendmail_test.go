@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 
@@ -40,7 +41,7 @@ type fakeMailer struct {
 	fail bool
 }
 
-func (m *fakeMailer) Send(to, tpl string, vars map[string]string) error {
+func (m *fakeMailer) Send(_ time.Time, to, tpl string, vars map[string]string) error {
 	if m.fail {
 		return errors.New("down")
 	}

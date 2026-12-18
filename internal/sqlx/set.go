@@ -17,9 +17,26 @@ var allowedCharsets = map[string]bool{
 // AllowedCharset reports whether a client character set is allowed (D33).
 func AllowedCharset(name string) bool { return allowedCharsets[strings.ToLower(name)] }
 
-var forbiddenModes = map[string]bool{
-	"ANSI_QUOTES": true, "NO_BACKSLASH_ESCAPES": true, "PIPES_AS_CONCAT": true, "ANSI": true,
-	"HIGH_NOT_PRECEDENCE": true,
+// allowedModes change neither MySQL's reading of a statement nor the parser's, which runs with none.
+var allowedModes = map[string]bool{
+	"ALLOW_INVALID_DATES": true, "ERROR_FOR_DIVISION_BY_ZERO": true, "NO_AUTO_VALUE_ON_ZERO": true,
+	"NO_DIR_IN_CREATE": true, "NO_ENGINE_SUBSTITUTION": true, "NO_UNSIGNED_SUBTRACTION": true,
+	"NO_ZERO_DATE": true, "NO_ZERO_IN_DATE": true, "ONLY_FULL_GROUP_BY": true,
+	"PAD_CHAR_TO_FULL_LENGTH": true, "STRICT_ALL_TABLES": true, "STRICT_TRANS_TABLES": true,
+	"TIME_TRUNCATE_FRACTIONAL": true, "TRADITIONAL": true,
+}
+
+// Exact names only: MySQL's own matching follows the collation.
+func AllowedSQLMode(v string) bool {
+	if v == "" {
+		return true
+	}
+	for _, m := range strings.Split(v, ",") {
+		if !allowedModes[strings.ToUpper(m)] {
+			return false
+		}
+	}
+	return true
 }
 
 // checkSet applies D33 and rejects the subject token in any SET that is
@@ -151,15 +168,14 @@ func checkSQLMode(e ast.ExprNode) error {
 	bad := unparseable("sql_mode value not allowed")
 	switch x := e.(type) {
 	case *ast.DefaultExpr:
+		// The backend's global mode: checked when the session opens.
 		return nil
 	case *driver.ValueExpr:
-		if x.Kind() != driver.KindString {
+		if !plainString(x) {
 			return bad
 		}
-		for _, m := range strings.Split(x.GetString(), ",") {
-			if forbiddenModes[strings.ToUpper(strings.TrimSpace(m))] {
-				return bad
-			}
+		if !AllowedSQLMode(x.GetString()) {
+			return bad
 		}
 		return nil
 	}

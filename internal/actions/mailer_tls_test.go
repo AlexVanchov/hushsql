@@ -240,7 +240,7 @@ func TestStartTLSWithLoginDelivers(t *testing.T) {
 	ca, cert := testCA(t, t.TempDir(), "ca")
 	r := &relay{cert: cert, offerTLS: true, offerAuth: true}
 	m := tlsMailer(t, policy.SMTP{Host: r.start(t), TLS: policy.SMTPTLSStartTLS, CA: ca, Username: relayUser, Password: relayPass})
-	if err := m.Send(secretTo, "welcome", nil); err != nil {
+	if err := m.Send(time.Time{}, secretTo, "welcome", nil); err != nil {
 		t.Fatal(err)
 	}
 	r.mu.Lock()
@@ -263,7 +263,7 @@ func TestImplicitTLSWithLoginDelivers(t *testing.T) {
 	ca, cert := testCA(t, t.TempDir(), "ca")
 	r := &relay{cert: cert, implicit: true, offerAuth: true}
 	m := tlsMailer(t, policy.SMTP{Host: r.start(t), TLS: policy.SMTPTLSImplicit, CA: ca, Username: relayUser, Password: relayPass})
-	if err := m.Send(secretTo, "welcome", nil); err != nil {
+	if err := m.Send(time.Time{}, secretTo, "welcome", nil); err != nil {
 		t.Fatal(err)
 	}
 	r.mu.Lock()
@@ -281,7 +281,7 @@ func TestStartTLSRefusesToDowngrade(t *testing.T) {
 	} {
 		m := tlsMailer(t, policy.SMTP{Host: r.start(t), TLS: policy.SMTPTLSStartTLS, CA: ca, Username: relayUser, Password: relayPass})
 		t.Log(name)
-		notSent(t, r, m.Send(secretTo, "welcome", nil))
+		notSent(t, r, m.Send(time.Time{}, secretTo, "welcome", nil))
 	}
 }
 
@@ -302,7 +302,7 @@ func TestRelayCertificateMustVerify(t *testing.T) {
 	} {
 		c.cfg.Host = c.r.start(t)
 		t.Log(name)
-		notSent(t, c.r, tlsMailer(t, c.cfg).Send(secretTo, "welcome", nil))
+		notSent(t, c.r, tlsMailer(t, c.cfg).Send(time.Time{}, secretTo, "welcome", nil))
 	}
 }
 
@@ -311,11 +311,11 @@ func TestLoginIsRequiredWhenConfigured(t *testing.T) {
 	// No AUTH on offer: the mail is not sent without the login.
 	r := &relay{cert: cert, offerTLS: true}
 	m := tlsMailer(t, policy.SMTP{Host: r.start(t), TLS: policy.SMTPTLSStartTLS, CA: ca, Username: relayUser, Password: relayPass})
-	notSent(t, r, m.Send(secretTo, "welcome", nil))
+	notSent(t, r, m.Send(time.Time{}, secretTo, "welcome", nil))
 
 	r = &relay{cert: cert, offerTLS: true, offerAuth: true, rejectAuth: true}
 	m = tlsMailer(t, policy.SMTP{Host: r.start(t), TLS: policy.SMTPTLSStartTLS, CA: ca, Username: relayUser, Password: relayPass})
-	err := m.Send(secretTo, "welcome", nil)
+	err := m.Send(time.Time{}, secretTo, "welcome", nil)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err == nil || r.messages != 0 || saw(r.secure, "MAIL") || saw(r.secure, "RCPT") || saw(r.plain, "AUTH") {
@@ -327,7 +327,7 @@ func TestSilentRelayTimesOut(t *testing.T) {
 	r := &relay{silent: true}
 	m := tlsMailer(t, policy.SMTP{Host: r.start(t), Timeout: policy.Duration(time.Second)})
 	start := time.Now()
-	notSent(t, r, m.Send(secretTo, "welcome", nil))
+	notSent(t, r, m.Send(time.Time{}, secretTo, "welcome", nil))
 	if d := time.Since(start); d > 3*time.Second {
 		t.Fatalf("gave up after %v", d)
 	}

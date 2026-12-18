@@ -4,10 +4,17 @@ HushSQL is hardened and tested, but not independently audited. Use with real per
 
 ## 0.2.0
 
-Not tagged yet. Everything after `v0.1.0`: the hardening of the proxy, gates 5 and 6, the deployment kit and the fixes of the second review (`DECISIONS.md` D59–D182, `REVIEW-NOTES.md`).
+Released 2026-12-18. Everything after `v0.1.0`: the hardening of the proxy, gates 5 and 6, the deployment kit and the fixes of the second and third review (`DECISIONS.md` D59–D195, `REVIEW-NOTES.md`).
 
 ### Security fixes
 
+- **Comment start after a dash (`--- `).** The scanner that keeps non-ASCII bytes out of statement text lost track after `--- ` and took code for a string. With that the parser differential of the next entry worked again: a statement classified as `SELECT 1` returned ciphertext and blind indexes of a protected table without an audit entry, and statements passed the deny list as far as MySQL. No plaintext was exposed. The scanner is fixed, and statements that are passed through now reach MySQL as text rebuilt from the parser's tokens: comments and whatever else the parser skipped are not sent. (The scanner did not exist in 0.1.0; the differential it guards against does.)
+- **Statement judged by another connection's statement.** Under load a connection could get the parse result of a statement another connection sent at the same moment: a denied statement was sent on, a plain one refused. Which one was up to timing. 0.1.0 has the same defect.
+- **`sql_mode`.** The list of refused modes is now a list of allowed ones; `IGNORE_SPACE` and `REAL_AS_FLOAT` are refused, and a backend whose global `sql_mode` holds a flag outside the list serves no session.
+- **Mail relay.** Replies of the relay are limited to 64 KiB per delivery, and a `SEND_MAIL` statement ends at the statement time limit. A relay error at `QUIT` no longer reports a delivered mail as `failed`. Recipient addresses must be ASCII.
+- **Revocation list.** Entries with a byte order mark or a zero-width character matched no token; the list must be printable ASCII now. Its file must be a regular file that group and others cannot write, and `hushsql check` checks it.
+- **Connections before login.** All addresses together may hold half of `max_connections` (`limits.max_unauthenticated`); link-local IPv6 clients are counted per /64 and interface.
+- **Strict load.** `backend.tls.mode: required` and a negative `auth.max_failures` need `insecure.allow_unverified_backend` and `insecure.allow_no_lockout`. User and role names with control characters are refused. Key files must belong to the server's user or root. The audit log path must be a regular file.
 - **Parser differential on non-ASCII bytes after `--`.** The TiDB parser read `--` followed by a lone 0xA0 or 0x85 byte as a comment; MySQL with a utf8mb4 connection did not. A statement built on that was classified as `SELECT 1`, passed through, and returned ciphertext and blind indexes of a protected table without an audit entry. No plaintext was exposed, because MySQL holds none. Text outside quoted strings, quoted names and comments must now be ASCII (`HSH004`). 0.1.0 uses the same parser version and has no such check. It was not re-tested; treat it as affected.
 - **Protected rows removed without an audit entry.** `DROP DATABASE` and `ALTER DATABASE` reached the backend, and a foreign key with `ON DELETE CASCADE` or `SET NULL` on a protected table let a statement on the parent table delete or rewrite protected rows with no entry. Both are rejected now (`HSH007`, `HSH001`).
 - **Shared backend account.** 0.1.0 ran as MySQL `root` in `deploy/`; a client could switch on the general log and read other sessions' ciphertexts and blind indexes. The proxy now checks its account's grants at start and rejects administrative statements and system schemas for every role (`HSH007`).
@@ -32,6 +39,8 @@ Not tagged yet. Everything after `v0.1.0`: the hardening of the proxy, gates 5 a
 - `smtp.tls`, `ca`, `server_name`, `username`, `password` and `timeout`: TLS, certificate verification and `AUTH PLAIN` for the mail relay.
 - `hushsql rotate -lock <path>`. A writing run takes a lock file also without an audit log, and its statements run under `limits.statement_timeout`.
 - `hushsql check`, `hushsql healthcheck`, `hushsql version`.
+- `limits.max_unauthenticated`; `insecure.allow_unverified_backend` and `insecure.allow_no_lockout`.
+- A lexing test: exhaustive over short strings, a fuzz target (`FuzzLexing`), and a comparison on MySQL in gate 5.
 - Structured logs (`log`), metrics with `/healthz` and `/readyz` (`metrics`), graceful shutdown (`shutdown`).
 - `COM_RESET_CONNECTION`, `COM_CHANGE_USER`, `CLIENT_FOUND_ROWS`.
 - Gates 5 and 6, `govulncheck` in CI, a release workflow, Dependabot.
@@ -46,6 +55,7 @@ Not tagged yet. Everything after `v0.1.0`: the hardening of the proxy, gates 5 a
 - A recovered panic is logged with its type and stack only, not its value.
 - `/readyz` reports `not ready: audit` after an audit append has failed, until one succeeds. It no longer opens the log file.
 - After refusing an oversized packet the server reads off the rest of it (up to 64 MiB, for at most five seconds) before it closes, so the client receives error 1153 instead of a connection reset.
+- Statements that are passed through reach MySQL without their comments (optimizer hints stay) and with other white space than space, tab and line breaks as a space; `1--1` is sent as `1- -1`.
 - Test credentials in `deploy/` are `<user>-test-password`; `make gate-6` replaces `make gate-4` as the full run.
 
 ### Breaking changes for a 0.1.0 setup
@@ -60,7 +70,10 @@ Not tagged yet. Everything after `v0.1.0`: the hardening of the proxy, gates 5 a
 - **Session-variable allow-list.** `SET` of a system variable outside the list of D160 is rejected, for example `max_execution_time`, `sql_select_limit`, `unique_checks` and `optimizer_switch`. `SLEEP`, `BENCHMARK`, `GET_LOCK` and related functions are rejected.
 - **`HSH008` and limits.** Limits are on without configuration: for example 1024 prepared statements per session, 4 MiB of statement text, 64 MiB per result, a one-hour idle timeout and a five-minute statement timeout. Check them against your workload.
 - **Stricter parsing.** Unquoted non-ASCII identifiers must be quoted with backticks. `COM_FIELD_LIST` on a protected table and cascading foreign keys on protected tables are rejected.
-- **Revocation file format.** Only for setups that ran an unreleased build with `revoked_file`: the file needs its last line `#end <number of entries>` and must be replaced by rename.
+- **Revocation file format.** Only for setups that ran an unreleased build with `revoked_file`: the file needs its last line `#end <number of entries>` and must be replaced by rename. It must be printable ASCII and not writable by group or others.
+- **`sql_mode`.** Only the flags listed in `docs/OPERATIONS.md` can be set, and the backend's global `sql_mode` must consist of them. MySQL 8.4's default does.
+- **Unverified backend TLS, lockout off.** `backend.tls.mode: required` and a negative `auth.max_failures` are refused without their `insecure.*` switch.
+- **Key file owner.** Key, certificate and CA files must be owned by the user the server runs as, or by root.
 - **Environment.** `HUSHSQL_SHAPES_MODE=learn` over `mode: enforce` stops the start.
 
 Not changed: the format of stored values, the blind index, the token format with `sub` and `exp`, and the `HSH001`–`HSH006` codes. Audit logs written by 0.1.0 still verify and are continued.

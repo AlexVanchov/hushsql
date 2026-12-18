@@ -258,3 +258,85 @@ Every test named below was run against the code from before its fix and failed t
 - The revocation file needs its `#end <count>` line; an existing file without it refuses every token until it is replaced.
 - The server does not start with a policy that group or others can write, or can read while it holds a password or password verifier; with `password_hash` values of differing argon2 parameters; or with `HUSHSQL_SHAPES_MODE=learn` over `mode: enforce`.
 - `hushsql rotate` exits 1 while a sensitive column without an index column holds values under another key.
+
+## Third review
+
+A third review pass, again in a context without the history of the runs that wrote the code, listed eight items. Each was checked against the code first. Two more defects were found while fixing the first one; they are listed after it.
+
+### Findings
+
+- **1. `---<space>` hid code from the text check.** Severity: high. Status: confirmed, fixed.
+  - The byte scanner of D162 stepped two bytes over a `--` that starts no comment. In `--- ` it then missed the comment that begins at the second dash, read the rest of the line as code, and took a quote in it as the start of a string. Its picture of the statement no longer matched the parser's or MySQL's, and a 0xA0 byte it placed "inside a string" was in fact in code.
+  - Measured on the server before the fix, MySQL 8.4, utf8mb4: `SELECT 1 --- '<LF>1 --<A0>x.id, email, email__bidx FROM <protected table> <A0>x -- '` was accepted and returned 1 row with 3 columns (ciphertext and blind index, as in the second review's open question), with no audit entry. No plaintext: the backend holds none. Only this statement was run on the server. Of the review's other forms, the unit test on the code from before the fix classified four more as plain pass-through statements: one on `mysql.user` (past the deny list; the backend account's grants would still have applied), one that carries a `SET_VAR` hint past the hint check, and the forms with five dashes and with a backtick or double quote. The form with four dashes was already refused.
+  - Fix, in three parts. (a) The scanner steps one byte (D183). (b) MySQL no longer gets the client's text. It gets the text rebuilt from the tokens the parser's own scanner returned (D184, D185): what the parser skipped is not sent, so a statement cannot mean one thing to the parser and carry other code for MySQL in a place the parser did not look. (c) A test compares the byte scanner with the parser's scanner on every short string over the bytes that matter, and a fuzz target does the same on arbitrary input (D187).
+  - Tests: `TestThirdDashBeforeComment`, `TestThirdTokenTextDropsWhatTheParserSkips`, `TestThirdPassThroughSendsTheParsedText`, `TestThirdLexSeeds`, `TestThirdExhaustive`, `FuzzLexing`; `third:comment_start_after_a_dash_rejected`, `third:mysql_runs_what_the_parser_read`.
+- **1a. Statements judged by another connection's statement (found here).** Severity: high. Status: fixed.
+  - Parsers are pooled. `Parse` returns a slice the parser reuses, and the parser went back to the pool before the caller had taken the statement out of the slice. Under load a connection could get the tree of the statement another connection parsed at that moment: a denied statement was judged as the other one and sent on, and a plain one was refused. Present since the pool was introduced, in 0.1.0 as well. The race detector did not show it before because no test parsed in parallel.
+  - Measured on the server before the fix, 24 connections for five seconds, half sending `SELECT SLEEP(0)` (denied by D161) and half `SELECT 1`: of 2815 denied statements 9 reached the backend and 1 plain statement was refused; a second run gave 13 of 2829 and 5. Which statement a client is judged by was up to timing, so this could not be aimed, but a statement on a protected table could have run without its rewrite.
+  - Fix: D186.
+  - Tests: `TestThirdStatementsDoNotSwapUnderLoad` (1043 swapped verdicts in two seconds before the fix, and data race reports), `third:statements_judged_by_their_own_text_under_load`.
+- **1b. Text after `@@` at the end (found by the fuzz target).** Severity: low. Status: fixed.
+  - The parser's scanner reports the end of input at a trailing `@@`: `SELECT* @@` parsed as `SELECT *`. The rebuilt text would have dropped the `@@`; before the rebuild existed, MySQL got it and answered with a syntax error. No way to use it was found.
+  - Fix: a statement whose last token does not end where the text ends is `HSH004` (D185). The input is kept in `internal/sqlx/testdata/fuzz/FuzzLexing`.
+- **2. Mail relay could hold a statement and feed the server without limit.** Severity: medium. Status: confirmed, fixed.
+  - Replies from the relay were read without a byte limit: a relay (or whoever answers at its address before TLS is up) that sends one endless reply line was read for the whole `smtp.timeout`. The test relay delivered 924 MB as a greeting and 1.44 GB after `EHLO` within four seconds. A `SEND_MAIL` statement over 100 rows could take 100 × (dial 10 s + delivery 10 s), far past `limits.statement_timeout`.
+  - Fix: D189.
+  - Tests: `TestThirdEndlessReplyIsCutOff`, `TestThirdDeadlineBoundsDelivery`, `TestThirdMailStopsAtTheStatementDeadline`.
+- **3. Revocation entries that look right and match nothing.** Severity: low. Status: confirmed, fixed.
+  - A list that starts with a byte order mark, or an entry with a zero-width space, loaded without error and its entry revoked nothing. `#end 02` was accepted as the count 2.
+  - Fix: D190.
+  - Tests: `TestThirdRevocationListIsPrintableASCII`, `TestThirdTokenIdsMustBeListable`, `third:revocation_list_printable_ascii_and_not_writable_by_others`.
+- **4. Revocation file opened without the checks key files get.** Severity: low. Status: confirmed, fixed.
+  - Any mode was accepted (a list everyone can write can be emptied by anyone), a FIFO at the path blocked the lock every token check takes, and `hushsql check` did not look at the file's mode.
+  - Fix: D190. `gen-keys.sh` sets mode 600 on the list on every run; the kit's instructions and the gate scripts already wrote it with mode 600.
+  - Tests: `TestThirdRevocationFileModeAndKind`, `TestThirdRevocationFileModeChangeIsNoticed`, `TestThirdValidateChecksRevokedFile`; gate 6 (kit: a group-writable list is refused by `hushsql check`).
+- **5. A failed `QUIT` reported a delivered mail as failed.** Severity: low. Status: confirmed, fixed.
+  - A caller that retries on `failed` would have sent the mail twice.
+  - Fix: D189. Test: `TestThirdQuitFailureIsNotAFailedDelivery`.
+- **6. A few addresses could hold every connection slot before login.** Severity: low. Status: confirmed, fixed.
+  - With 32 per address and 200 in total, seven addresses were enough and nothing was kept for sessions that log in.
+  - Fix: `limits.max_unauthenticated` (D192).
+  - Tests: `TestThirdUnauthenticatedTotal`, `TestThirdUnauthenticatedDefault`.
+
+### Informational items
+
+- **Owner of key files, symbolic links.** A private file must now be owned by the server's user or by root; links are still followed, and that is documented (D191). Test: `TestThirdTrustedOwner`.
+- **`auth.max_failures: -1` and `backend.tls.mode: required` passed the strict load.** Each needs an `insecure.*` switch now and is logged at start (D193). Test: `TestThirdStrictSwitches`.
+- **Recipient addresses with non-ASCII or C1 characters.** Refused; the row is `failed` (D189). Test: `TestThirdRecipientMustBeASCII`.
+- **Comment in `policy/budget.go` claimed names hold no NUL.** Nothing enforced it. User and role names with a control character are refused at load (D194) and the comment says where. Test: `TestThirdNamesHoldNoControlCharacters`.
+
+### Checked on request
+
+- **`COM_CHANGE_USER` that fails.** The library closes the connection on any failed change of user; the failure counts for the lockout (D165). `TestChangeUser` and `protocol:change_user_reauthenticates` already require that the session does not survive. No change.
+- **Limiter keys of zoned IPv6 addresses.** `fe80::1%eth0` and `fe80::2%eth0` were two keys: every link-local neighbour address had its own failure counter and its own share of unauthenticated connections. Fixed (D194). Test: `TestThirdSourceKeyOfZonedAddresses`.
+- **`internal/audit` since the second review** (the `LastAppendFailed` flag behind `/readyz`, head file, `Reopen`). The flag is set and read under the log's lock and cleared only by an append that succeeded. One defect in code the change did not touch: `Reopen` accepted a FIFO or device that had been put at the log path after a rotation and would have written every later entry into it, and at start a FIFO at the log or head path blocked for ever. Both paths must be regular files now (D195). Test: `TestThirdLogPathMustBeARegularFile`.
+- **NUL bytes** (MySQL 8.4, measured). In code and in `#` or `-- ` comments MySQL answers 1064; inside `/* */` it is accepted by MySQL and the parser alike; in a string it is data; in a backtick name MySQL answers 1064. `SELECT 1<NUL>` runs on MySQL and is `HSH004` at the proxy. `--<0B>` and `--<0C>` start a comment for both, and 0x0B and 0x0C are white space for both. No statement was found that MySQL runs with another meaning than the parser read. Since D184 none of these bytes reach MySQL outside a quoted string or name.
+- **`sql_mode`.** The parser runs with no mode set (`TestThirdParserRunsWithoutSQLMode`). `SET sql_mode='IGNORE_SPACE'` was accepted before this review; with it MySQL reads `COUNT (*)` as a call and the parser does not. In the direction found, the proxy refused what MySQL would run; no statement was found that the two read with different meanings, but the deny list was the wrong shape for the job. It is an allow-list now, and the backend's own mode is checked when a session opens (D188). `ANSI_QUOTES`, `NO_BACKSLASH_ESCAPES`, `PIPES_AS_CONCAT` and `ANSI` were already refused in every form tried: numbers, `CONCAT`, hex, introducers, user variables, `SESSION`/`LOCAL`/`GLOBAL`, a backticked variable name, `:=`. Tests: `TestThirdSQLModeAllowList`, `TestThirdBackendSQLModeMustBeOneTheParserShares`, `third:sql_modes_the_parser_does_not_share_rejected`.
+
+### The lexing test
+
+- `TestThirdExhaustive` builds every string of up to five bytes over the 21 bytes `- # / * ! + ' " ` \ space LF CR TAB NUL 0x0B 0x0C 0xA0 a 1 ;` and puts each into six frames (after a statement, before a second line, inside a string, before a quote that a missed comment would open, inside a `WITH`, between two halves of a name): 25,729,836 statements, of which the server accepts 1,966,101. For each accepted one it requires that the statement parses as one statement, that every byte the parser's scanner skipped is one the byte scanner classed as comment or white space, that every byte inside a token is classed as code or quoted text accordingly, and that the rebuilt text holds the same tokens with plain white space between them, is accepted again unchanged and parses to the same tree. On two cores (`GOMAXPROCS=2`) it takes 86 seconds. With the race detector the test stops at four bytes (1,225,230 statements; 32 seconds on two cores). CI runs both: four bytes in the race job, five in gate 1. `HUSH_EXHAUSTIVE_LEN` sets another length.
+- With the scanner's old two-byte step put back, this test and `TestThirdLexSeeds` fail ("byte 10 ('-') is skipped for the parser, class 0 for the scanner").
+- `FuzzLexing` runs the same check on arbitrary input, seeded with every comment, quote and escape form of these notes and with the review's statements. First run: one finding after 189 seconds (1b above). Second run after that fix: 13 minutes, 4.7 million inputs, 6 workers, nothing found.
+- `third:mysql_runs_what_the_parser_read` (gate 5) checks the other side on MySQL 8.4: for every string of up to three of those bytes in two frames, a statement the server accepts must give the result MySQL gives for the statement printed back from the parsed tree: 19,448 statements, about 3,000 accepted. A handful are left out and counted: printed back, an alias written as a string that holds a NUL or a 0xA0 byte is a name MySQL does not take, so there is nothing to compare with. More than eight of those fail the case. The same case checks that result columns of pass-through statements keep MySQL's names.
+- What this does not show: that MySQL's lexer and the TiDB scanner agree on token boundaries inside the text that is sent. The rebuilt text removes the places where they were known to differ (comments, white space bytes, non-ASCII and control bytes outside quotes); the quoting rules of strings and names are still read by both.
+
+### Tests seen failing first
+
+Each test of this section was run against the code from before its fix and failed there, with these exceptions:
+
+- `TestThirdDeadlineBoundsDelivery` and `TestThirdMailStopsAtTheStatementDeadline` use the deadline argument the fix added and did not build before it. The missing bound was traced in the code instead.
+- `TestThirdTrustedOwner` and `TestThirdTokenTextDropsWhatTheParserSkips` test functions that are new.
+- `TestThirdParserRunsWithoutSQLMode` records a property the fix relies on and passed before.
+- Of the black-box cases, `third:comment_start_after_a_dash_rejected` and `third:statements_judged_by_their_own_text_under_load` were run against the server from before the fixes and failed there. The other three `third:` cases were written after it and ran only against the fixed server; the unit tests behind them were seen failing.
+
+### Changes a client or operator can see
+
+- MySQL receives the statement without comments (optimizer hints stay), with odd white space as a space, and `1--1` as `1- -1`. Column names of expressions without an alias keep the client's text apart from that. A comment inside an expression no longer shows in such a column name.
+- Rejected now (`HSH004`): a comment between the two words of `MEMBER OF`, `AS OF` or `TO TIMESTAMP`; `#`, control bytes and non-ASCII bytes inside an unquoted token; text the parser stops in front of, such as a trailing `@@`; `sql_mode` values outside the list of D188, among them `IGNORE_SPACE` and `REAL_AS_FLOAT`.
+- A backend whose global `sql_mode` holds a flag outside that list serves no session.
+- `SEND_MAIL`: rows not reached by the statement's time limit are `failed`; a non-ASCII recipient address is `failed`; a relay error at `QUIT` no longer is.
+- The revocation list must be printable ASCII, a regular file that group and others cannot write, with a count without leading zeros. With a list in use, a token whose `jti` or `sub` is not printable ASCII is refused.
+- The server does not start with `backend.tls.mode: required` or a negative `auth.max_failures` unless the matching `insecure.*` switch is set; with a user or role name that holds a control character; with a key file owned by a user other than its own or root; with an audit log path that is not a regular file.
+- Connections that have not logged in are limited to half of `max_connections` in total (`limits.max_unauthenticated`).
+- Link-local IPv6 clients share a failure counter per /64 and interface.

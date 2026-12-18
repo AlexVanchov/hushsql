@@ -65,7 +65,7 @@ func TestPassThroughDenyList(t *testing.T) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, q := range f.queries {
-		if q != "SELECT a, b" && !strings.HasPrefix(q, "SET NAMES ") && !strings.HasPrefix(q, "SET SESSION max_execution_time=") {
+		if q != "SELECT a, b" && q != modeQuery && !strings.HasPrefix(q, "SET NAMES ") && !strings.HasPrefix(q, "SET SESSION max_execution_time=") {
 			t.Fatalf("backend received %q", q)
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -354,6 +355,9 @@ func build(raw *rawPolicy) (*Policy, error) {
 	}
 
 	for name, rr := range raw.Roles {
+		if hasControl(name) {
+			return nil, errors.New("policy: role name with a control character")
+		}
 		r := &Role{Name: name}
 		for _, a := range rr.Actions {
 			if a != ActionSendMail {
@@ -387,6 +391,9 @@ func build(raw *rawPolicy) (*Policy, error) {
 	for name, u := range raw.Users {
 		if name == "" {
 			return nil, errors.New("policy: user with empty name")
+		}
+		if hasControl(name) {
+			return nil, errors.New("policy: user name with a control character")
 		}
 		u := u
 		u.Name = name
@@ -486,4 +493,9 @@ func (r *Role) Can(action string) bool {
 		}
 	}
 	return false
+}
+
+// Names are joined with NUL into budget keys and written to logs.
+func hasControl(s string) bool {
+	return strings.IndexFunc(s, unicode.IsControl) >= 0
 }

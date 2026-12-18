@@ -252,6 +252,10 @@ rc=0; out=$(kit_check "${kit_vars[@]}" -e "HUSHSQL_APP_PASSWORD_HASH=$kit_hash")
 (umask 077; printf '#end 0\n' >"$OUT/kit-revocation/revoked.txt.new") && mv "$OUT/kit-revocation/revoked.txt.new" "$OUT/kit-revocation/revoked.txt"
 out=$(kit_check "${kit_vars[@]}" -e "HUSHSQL_APP_PASSWORD_HASH=$kit_hash") || { echo "$out" | tail -3; fail "kit: hushsql check refuses the template"; }
 echo "$out" | grep -q '^OK /etc/hushsql/production.yaml' || fail "kit: check prints no OK line"
+chmod 660 "$OUT/kit-revocation/revoked.txt"
+rc=0; out=$(kit_check "${kit_vars[@]}" -e "HUSHSQL_APP_PASSWORD_HASH=$kit_hash") || rc=$?
+[ "$rc" -ne 0 ] && echo "$out" | grep -q 'revoked_file.*writable by group or others' || { echo "$out" | tail -2; fail "kit: a group-writable revocation list is not refused"; }
+chmod 600 "$OUT/kit-revocation/revoked.txt"
 rc=0; out=$(kit_check "${kit_vars[@]}") || rc=$?
 [ "$rc" -ne 0 ] && echo "$out" | grep -q 'environment variable HUSHSQL_APP_PASSWORD_HASH is not set' || { echo "$out" | tail -2; fail "kit: an unset variable is not refused by name"; }
 rc=0; out=$(kit_check "${kit_vars[@]}" -e HUSHSQL_APP_PASSWORD_HASH=CHANGE_ME) || rc=$?

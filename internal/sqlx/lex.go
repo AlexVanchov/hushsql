@@ -6,32 +6,50 @@ import "strings"
 // for one statement.
 var cappingHints = []string{"set_var", "resource_group", "max_execution_time"}
 
+// Byte classes of scanInto.
+const (
+	classCode    = 0
+	classQuoted  = 1
+	classComment = 2
+)
+
 // scanText rejects text the parser and MySQL may split into tokens
 // differently, and optimizer hints that lift the server's limits. Outside
 // quotes and comments every byte must be ASCII: the parser takes a lone
 // 0xA0 or 0x85 after "--" for a space, MySQL (utf8mb4) for part of a name.
 // hint is reported apart so the admin verdict keeps its place (D81).
-func scanText(sql string) (rej *Reject, hint bool) {
+func scanText(sql string) (rej *Reject, hint bool) { return scanInto(sql, nil) }
+
+// scanInto is scanText; classes, if given, records how each byte was read.
+func scanInto(sql string, classes []byte) (rej *Reject, hint bool) {
+	mark := func(from, to int, class byte) int {
+		for j := from; classes != nil && j < to; j++ {
+			classes[j] = class
+		}
+		return to
+	}
 	n := len(sql)
 	for i := 0; i < n; {
 		c := sql[i]
 		switch {
 		case c == '\'' || c == '"' || c == '`':
-			i = skipQuoted(sql, i)
+			i = mark(i, skipQuoted(sql, i), classQuoted)
 		case c == '#':
-			i = skipLine(sql, i)
+			i = mark(i, skipLine(sql, i), classComment)
 		case c == '-' && i+1 < n && sql[i+1] == '-':
 			if i+2 == n {
+				mark(i, n, classComment)
 				return nil, hint
 			}
 			switch d := sql[i+2]; {
 			case d == ' ' || (d >= '\t' && d <= '\r'):
-				i = skipLine(sql, i)
+				i = mark(i, skipLine(sql, i), classComment)
 			case d < 0x20 || d == 0x7f:
 				// MySQL starts a comment here, the parser does not.
 				return unparseable("control character after --"), false
 			default:
-				i += 2
+				// One byte: the second dash can start a comment itself.
+				i++
 			}
 		case c == '/' && i+1 < n && sql[i+1] == '*':
 			end := strings.Index(sql[i+2:], "*/")
@@ -46,7 +64,7 @@ func scanText(sql string) (rej *Reject, hint bool) {
 					hint = hint || strings.Contains(l, h)
 				}
 			}
-			i = next
+			i = mark(i, next, classComment)
 		case c >= 0x80:
 			return unparseable("non-ASCII character outside quotes"), false
 		default:

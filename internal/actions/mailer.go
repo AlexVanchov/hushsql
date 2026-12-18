@@ -108,7 +108,8 @@ func bareAddress(s string) (string, error) {
 		return "", errRecip
 	}
 	for _, r := range s {
-		if r <= 0x20 || r == 0x7f || r == '<' || r == '>' || r == ',' || r == ';' || r == '"' || r == '(' || r == ')' {
+		// ASCII only: an 8-bit RCPT needs SMTPUTF8, which is not negotiated.
+		if r <= 0x20 || r >= 0x7f || r == '<' || r == '>' || r == ',' || r == ';' || r == '"' || r == '(' || r == ')' {
 			return "", errRecip
 		}
 	}
@@ -144,8 +145,8 @@ func crlf(s string) string {
 	return strings.ReplaceAll(s, "\n", "\r\n")
 }
 
-// dotStuff is handled by smtp.Client.Data; the body only needs CRLF normalisation.
-func (m *Mailer) Send(to, template string, vars map[string]string) error {
+// Send delivers one message; no delivery starts or goes on after deadline, if set.
+func (m *Mailer) Send(deadline time.Time, to, template string, vars map[string]string) error {
 	rcpt, err := bareAddress(to)
 	if err != nil {
 		return errRecip
@@ -178,7 +179,7 @@ func (m *Mailer) Send(to, template string, vars map[string]string) error {
 	msg.WriteString("Content-Transfer-Encoding: 8bit\r\n\r\n")
 	msg.WriteString(crlf(body))
 	msg.WriteString("\r\n")
-	if stage := m.deliver(rcpt, msg.Bytes()); stage != "" {
+	if stage := m.deliver(deadline, rcpt, msg.Bytes()); stage != "" {
 		// The step only: relay answers can quote the recipient.
 		slog.Warn("mail not sent", "step", stage)
 		return errSend
@@ -200,17 +201,50 @@ func (a plainAuth) Next(_ []byte, more bool) ([]byte, error) {
 	return nil, nil
 }
 
+// maxReplyBytes bounds a delivery's replies: net/smtp reads a line of any length.
+const maxReplyBytes = 64 << 10
+
+var errReplyTooLong = errors.New("actions: relay sent too much")
+
+// cappedConn fails every read once the relay has sent more than left bytes.
+type cappedConn struct {
+	net.Conn
+	left int
+}
+
+func (c *cappedConn) Read(p []byte) (int, error) {
+	if c.left <= 0 {
+		return 0, errReplyTooLong
+	}
+	if len(p) > c.left {
+		p = p[:c.left]
+	}
+	n, err := c.Conn.Read(p)
+	c.left -= n
+	return n, err
+}
+
 // deliver returns the step that failed, or "" when the relay accepted the message.
-func (m *Mailer) deliver(rcpt string, msg []byte) string {
-	conn, err := net.DialTimeout("tcp", m.host, m.timeout)
+func (m *Mailer) deliver(deadline time.Time, rcpt string, msg []byte) string {
+	// One deadline for the whole delivery: connect, TLS handshake, dialogue.
+	end := time.Now().Add(m.timeout)
+	if !deadline.IsZero() && deadline.Before(end) {
+		end = deadline
+	}
+	if !time.Now().Before(end) {
+		return "deadline"
+	}
+	d := net.Dialer{Deadline: end}
+	raw, err := d.Dial("tcp", m.host)
 	if err != nil {
 		return "connect"
 	}
-	defer conn.Close()
-	// One deadline for the whole delivery, TLS handshake included.
-	if err := conn.SetDeadline(time.Now().Add(m.timeout)); err != nil {
+	defer raw.Close()
+	if err := raw.SetDeadline(end); err != nil {
 		return "connect"
 	}
+	// Under TLS too: the cap counts what arrives on the socket.
+	var conn net.Conn = &cappedConn{Conn: raw, left: maxReplyBytes}
 	encrypted := false
 	if m.mode == policy.SMTPTLSImplicit {
 		tc := tls.Client(conn, m.tls.Clone())
@@ -268,9 +302,8 @@ func (m *Mailer) deliver(rcpt string, msg []byte) string {
 	if err := w.Close(); err != nil {
 		return "data"
 	}
-	if err := c.Quit(); err != nil {
-		return "quit"
-	}
+	// The relay has accepted the message: a failed QUIT changes nothing.
+	_ = c.Quit()
 	return ""
 }
 

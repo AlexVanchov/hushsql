@@ -54,6 +54,10 @@ type Insecure struct {
 	AllowPlaintextBackend   bool `yaml:"allow_plaintext_backend"`
 	AllowPlaintextPasswords bool `yaml:"allow_plaintext_passwords"`
 	AllowPlaintextSMTP      bool `yaml:"allow_plaintext_smtp"`
+	// backend.tls.mode required: encrypted, the certificate not checked.
+	AllowUnverifiedBackend bool `yaml:"allow_unverified_backend"`
+	// auth.max_failures below zero: no lockout after failed logins.
+	AllowNoLockout bool `yaml:"allow_no_lockout"`
 }
 
 // Auth is the failed-login limiter: after MaxFailures failures from one
@@ -70,22 +74,24 @@ type Limits struct {
 	MaxConnections     int `yaml:"max_connections"`
 	MaxUserConnections int `yaml:"max_user_connections"`
 	// Connections of one source address that have not logged in yet.
-	MaxUnauthenticatedPerSource int      `yaml:"max_unauthenticated_per_source"`
-	HandshakeTimeout            Duration `yaml:"handshake_timeout"`
-	IdleTimeout                 Duration `yaml:"idle_timeout"`
-	ClientWriteTimeout          Duration `yaml:"client_write_timeout"`
-	MaxPacketBytes              int      `yaml:"max_packet_bytes"`
-	MaxQueryBytes               int      `yaml:"max_query_bytes"`
-	MaxPreparedStatements       int      `yaml:"max_prepared_statements"`
-	MaxParameters               int      `yaml:"max_parameters"`
-	MaxInList                   int      `yaml:"max_in_list"`
-	MaxResultRows               int      `yaml:"max_result_rows"`
-	MaxResultBytes              int      `yaml:"max_result_bytes"`
-	MaxMailJSONBytes            int      `yaml:"max_mail_json_bytes"`
-	MaxShapes                   int      `yaml:"max_shapes"`
-	StatementTimeout            Duration `yaml:"statement_timeout"`
-	BackendConnectTimeout       Duration `yaml:"backend_connect_timeout"`
-	BackendWriteTimeout         Duration `yaml:"backend_write_timeout"`
+	MaxUnauthenticatedPerSource int `yaml:"max_unauthenticated_per_source"`
+	// Unset: half of MaxConnections, so logged-in sessions keep the other half.
+	MaxUnauthenticated    int      `yaml:"max_unauthenticated"`
+	HandshakeTimeout      Duration `yaml:"handshake_timeout"`
+	IdleTimeout           Duration `yaml:"idle_timeout"`
+	ClientWriteTimeout    Duration `yaml:"client_write_timeout"`
+	MaxPacketBytes        int      `yaml:"max_packet_bytes"`
+	MaxQueryBytes         int      `yaml:"max_query_bytes"`
+	MaxPreparedStatements int      `yaml:"max_prepared_statements"`
+	MaxParameters         int      `yaml:"max_parameters"`
+	MaxInList             int      `yaml:"max_in_list"`
+	MaxResultRows         int      `yaml:"max_result_rows"`
+	MaxResultBytes        int      `yaml:"max_result_bytes"`
+	MaxMailJSONBytes      int      `yaml:"max_mail_json_bytes"`
+	MaxShapes             int      `yaml:"max_shapes"`
+	StatementTimeout      Duration `yaml:"statement_timeout"`
+	BackendConnectTimeout Duration `yaml:"backend_connect_timeout"`
+	BackendWriteTimeout   Duration `yaml:"backend_write_timeout"`
 }
 
 // DefaultLimits are the limits of a policy that sets none.
@@ -94,6 +100,7 @@ func DefaultLimits() Limits {
 		MaxConnections:              200,
 		MaxUserConnections:          100,
 		MaxUnauthenticatedPerSource: 32,
+		MaxUnauthenticated:          100,
 		HandshakeTimeout:            Duration(10 * time.Second),
 		IdleTimeout:                 Duration(time.Hour),
 		ClientWriteTimeout:          Duration(time.Minute),
@@ -128,6 +135,13 @@ func (l Limits) WithDefaults() Limits {
 		if *f.v == 0 {
 			*f.v = *f.d
 		}
+	}
+	if l.MaxUnauthenticated == 0 {
+		total := l.MaxConnections
+		if total < 0 {
+			total = d.MaxConnections
+		}
+		l.MaxUnauthenticated = max(total/2, 1)
 	}
 	durs := []struct{ v, d *Duration }{
 		{&l.HandshakeTimeout, &d.HandshakeTimeout}, {&l.IdleTimeout, &d.IdleTimeout},
@@ -303,6 +317,13 @@ func (p *Policy) strictProd(users []string) error {
 	}
 	if p.Backend.TLS.Mode == BackendTLSDisabled && !p.Insecure.AllowPlaintextBackend {
 		return errors.New("policy: the backend connection is not encrypted; set backend.tls, or insecure.allow_plaintext_backend")
+	}
+	// Encrypted to whoever answers: an attacker on the path can be the backend.
+	if p.Backend.TLS.Mode == BackendTLSRequired && !p.Insecure.AllowUnverifiedBackend {
+		return errors.New("policy: backend.tls.mode required does not verify the backend certificate; use mode verify with backend.tls.ca, or set insecure.allow_unverified_backend")
+	}
+	if p.Auth.MaxFailures < 0 && !p.Insecure.AllowNoLockout {
+		return errors.New("policy: auth.max_failures below zero turns the login lockout off; set a limit, or insecure.allow_no_lockout")
 	}
 	if p.SMTP.Host != "" && !p.SMTP.Encrypted() && !p.Insecure.AllowPlaintextSMTP {
 		return errors.New("policy: mail to the relay is not encrypted; set smtp.tls to starttls or implicit, or insecure.allow_plaintext_smtp")

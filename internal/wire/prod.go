@@ -27,6 +27,7 @@ import (
 	"github.com/AlexVanchov/hushsql/internal/backend"
 	"github.com/AlexVanchov/hushsql/internal/metrics"
 	"github.com/AlexVanchov/hushsql/internal/policy"
+	"github.com/AlexVanchov/hushsql/internal/sqlx"
 )
 
 // CodeLimit rejects what exceeds a resource limit of the policy.
@@ -59,18 +60,19 @@ func limitErr(what string) error {
 }
 
 var limitText = map[string]string{
-	"connections":         "too many connections",
-	"user_connections":    "too many connections for this user",
-	"unauthenticated":     "too many connections from this address that have not logged in",
-	"logins":              "too many logins in progress",
-	"query_bytes":         "statement too long",
-	"prepared_statements": "too many prepared statements in this session",
-	"parameters":          "too many parameters",
-	"in_list":             "too many values compared with a sensitive column",
-	"result_rows":         "result has too many rows",
-	"result_bytes":        "result too large",
-	"mail_json_bytes":     "SEND_MAIL variables too large",
-	"statement_timeout":   "statement timeout",
+	"connections":           "too many connections",
+	"user_connections":      "too many connections for this user",
+	"unauthenticated":       "too many connections from this address that have not logged in",
+	"unauthenticated_total": "too many connections that have not logged in",
+	"logins":                "too many logins in progress",
+	"query_bytes":           "statement too long",
+	"prepared_statements":   "too many prepared statements in this session",
+	"parameters":            "too many parameters",
+	"in_list":               "too many values compared with a sensitive column",
+	"result_rows":           "result has too many rows",
+	"result_bytes":          "result too large",
+	"mail_json_bytes":       "SEND_MAIL variables too large",
+	"statement_timeout":     "statement timeout",
 }
 
 // certStore holds the listener certificate; Reload swaps it for new
@@ -297,6 +299,7 @@ func (s *Server) loggedIn(sess *session) {
 		return
 	}
 	sess.authed = true
+	s.unauth--
 	if s.preAuth[sess.src]--; s.preAuth[sess.src] <= 0 {
 		delete(s.preAuth, sess.src)
 	}
@@ -473,6 +476,9 @@ func (s *session) setup() error {
 	if err := s.setCollation(s.conn.CollationID()); err != nil {
 		return err
 	}
+	if err := s.checkMode(); err != nil {
+		return err
+	}
 	if t := time.Duration(s.srv.lim.StatementTimeout); t > 0 {
 		// MySQL interrupts a SELECT itself; the proxy deadline covers the rest.
 		if _, err := s.be.Execute(fmt.Sprintf("SET SESSION max_execution_time=%d", t.Milliseconds())); err != nil {
@@ -481,6 +487,30 @@ func (s *session) setup() error {
 	}
 	return nil
 }
+
+var errBackendMode = mysql.NewError(mysql.ER_UNKNOWN_ERROR, "HSH004: the backend's sql_mode is not supported")
+
+// A session that starts in a sql_mode the parser does not share would be read differently.
+func (s *session) checkMode() error {
+	r, err := s.be.Execute("SELECT @@SESSION.sql_mode")
+	if err != nil {
+		return s.backendErr(err)
+	}
+	if r.Resultset == nil || len(r.Values) != 1 {
+		return errBackendMode
+	}
+	mode, err := r.GetString(0, 0)
+	if err != nil || !sqlx.AllowedSQLMode(mode) {
+		backendModeOnce.Do(func() {
+			slog.Error("the backend's sql_mode holds a flag the server does not support; no session can open",
+				"supported", "strict and date flags only; not ANSI, ANSI_QUOTES, NO_BACKSLASH_ESCAPES, PIPES_AS_CONCAT, HIGH_NOT_PRECEDENCE, IGNORE_SPACE, REAL_AS_FLOAT")
+		})
+		return errBackendMode
+	}
+	return nil
+}
+
+var backendModeOnce sync.Once
 
 // acquire opens the session's backend connection with the client's flags.
 func (s *session) acquire(db string) error {

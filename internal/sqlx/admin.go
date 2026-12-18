@@ -4,7 +4,6 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 )
 
@@ -186,39 +185,38 @@ func dynamicSQL(stmt ast.StmtNode) bool {
 }
 
 // Guard is the check for servers without protected tables: the statement
-// must parse as one statement the deny list accepts. It returns nil to pass.
-func Guard(sql string) (rej *Reject) {
+// must parse as one statement the deny list accepts. It returns the text to
+// send to MySQL (see Plan.Pass), or the rejection.
+func Guard(sql string) (pass string, rej *Reject) {
 	defer func() {
 		if r := recover(); r != nil {
-			rej = unparseable("statement could not be classified")
+			pass, rej = "", unparseable("statement could not be classified")
 		}
 	}()
 	if hasVersionComment(sql) {
-		return unparseable("version comments are not allowed")
+		return "", unparseable("version comments are not allowed")
 	}
-	r, hint := scanText(sql)
+	clean, hint, r := cleanText(sql)
 	if r != nil {
-		return r
+		return "", r
 	}
-	p := parsers.Get().(*parser.Parser)
-	stmts, _, err := p.ParseSQL(sql)
-	parsers.Put(p)
-	if err != nil {
-		return unparseable("statement could not be parsed")
+	stmt, r := parseClean(clean)
+	if r != nil {
+		return "", r
 	}
-	if len(stmts) != 1 {
-		return unparseable("exactly one statement is required")
+	if dynamicSQL(stmt) {
+		return "", unparseable("statement type is not allowed")
 	}
-	if dynamicSQL(stmts[0]) {
-		return unparseable("statement type is not allowed")
-	}
-	if s, ok := stmts[0].(*ast.SetStmt); ok {
+	if s, ok := stmt.(*ast.SetStmt); ok {
 		if err := checkSet(s); err != nil {
-			return err.(*Reject)
+			return "", err.(*Reject)
 		}
 	}
 	if hint {
-		return errAdmin
+		return "", errAdmin
 	}
-	return adminCheck(stmts[0])
+	if r := adminCheck(stmt); r != nil {
+		return "", r
+	}
+	return clean, nil
 }

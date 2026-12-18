@@ -2,6 +2,7 @@ package authn
 
 import (
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -36,7 +37,7 @@ func NewLimiter(max int, window, lockout time.Duration, now func() time.Time) *L
 }
 
 // SourceKey is the limiter key of a remote address: the IPv4 address or the
-// IPv6 /64, since one host owns a whole /64.
+// IPv6 /64, since one host owns a whole /64; a zone (fe80::1%eth0) stays part of the key.
 func SourceKey(addr net.Addr) string {
 	if addr == nil {
 		return ""
@@ -45,14 +46,20 @@ func SourceKey(addr net.Addr) string {
 	if err != nil {
 		host = addr.String()
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
 		return host
 	}
-	if v4 := ip.To4(); v4 != nil {
-		return v4.String()
+	zone := ip.Zone()
+	ip = ip.WithZone("").Unmap()
+	if ip.Is4() {
+		return ip.String()
 	}
-	return ip.Mask(net.CIDRMask(64, 128)).String()
+	key := netip.PrefixFrom(ip, 64).Masked().Addr().String()
+	if zone != "" {
+		key += "%" + zone
+	}
+	return key
 }
 
 // Blocked reports whether key is locked out now.

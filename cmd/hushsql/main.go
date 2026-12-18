@@ -182,7 +182,10 @@ func insecureWarnings(pol *policy.Policy) []string {
 		w = append(w, "insecure.allow_plaintext_backend: the backend connection is not encrypted")
 	}
 	if pol.Backend.TLS.Mode == policy.BackendTLSRequired {
-		w = append(w, "backend.tls.mode required: the backend certificate is not verified")
+		w = append(w, "insecure.allow_unverified_backend: the backend certificate is not verified")
+	}
+	if pol.Auth.MaxFailures < 0 {
+		w = append(w, "insecure.allow_no_lockout: failed logins never lock a source address out")
 	}
 	if pol.SMTP.Host != "" && !pol.SMTP.Encrypted() {
 		w = append(w, "insecure.allow_plaintext_smtp: recipient addresses reach the mail relay unencrypted")

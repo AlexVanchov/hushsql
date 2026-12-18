@@ -31,7 +31,7 @@ subject_tokens:
   audience: CHANGE_ME                                          # aud must contain this value (default: not checked)
   issuer: CHANGE_ME                                            # iss must equal this value (default: not checked)
   max_lifetime: 15m                                            # exp - iat at most this; iat becomes required (default: no limit)
-  revoked_file: ./revoked.txt                                  # jti per line or sub:<id>, last line "#end <count>"; replace by rename only
+  revoked_file: ./revoked.txt                                  # jti per line or sub:<id>, last line "#end <count>"; printable ASCII, mode 600 or 640; replace by rename only
 
 users:                                                         # only verifiers are stored: paste the output of "hushsql passwd"
   app: {password_hash: "CHANGE_ME", role: app}
@@ -63,7 +63,7 @@ smtp:                                                          # for SEND_MAIL
   # server_name: smtp.example.test                             # name the certificate must carry; default: the host
   # username: hushsql                                          # AUTH PLAIN, sent over TLS only
   # password: "${HUSHSQL_SMTP_PASSWORD}"                       # from the environment, or keep this file at mode 600
-  timeout: 10s                                                 # for one delivery, connect to QUIT; the default
+  timeout: 10s                                                 # for one delivery; the default
   from: noreply@example.test
   templates:
     welcome: {subject: "Welcome", body: "Hello {{name}}"}      # {{key}} takes values from the caller's JSON, never from the column
@@ -74,6 +74,7 @@ limits:                                                        # the defaults; 0
   max_connections: 200                                         # client connections in total
   max_user_connections: 100                                    # per user
   max_unauthenticated_per_source: 32                           # connections of one address that have not logged in yet
+  max_unauthenticated: 100                                     # of all addresses together; default: half of max_connections
   handshake_timeout: 10s                                       # accept to completed login
   idle_timeout: 1h                                             # session without a command
   client_write_timeout: 1m                                     # a client that stops reading its result
@@ -94,4 +95,4 @@ log: {format: json, level: info}                               # format: text (d
 metrics: {listen: "127.0.0.1:9104"}                            # /metrics, /healthz, /readyz; off when absent; no TLS or login, keep it on loopback
 shutdown: {grace: 10s}                                         # on SIGTERM: time for running statements to finish (default 10s)
 
-# insecure: {allow_plaintext_clients: true, allow_plaintext_backend: true, allow_plaintext_passwords: true, allow_plaintext_smtp: true}   # test switches, each logged at start-up
+# insecure: {allow_plaintext_clients: true, allow_plaintext_backend: true, allow_plaintext_passwords: true, allow_plaintext_smtp: true, allow_unverified_backend: true, allow_no_lockout: true}   # test switches, each logged at start-up

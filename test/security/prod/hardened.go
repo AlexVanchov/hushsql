@@ -188,6 +188,7 @@ func registerHardened() {
 	registerTokens()
 	registerAudit()
 	registerSecond()
+	registerThird()
 	// Last: they lock this container's address out for a few seconds.
 	registerLockout()
 	registerLockoutOpen()

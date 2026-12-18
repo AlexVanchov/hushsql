@@ -11,7 +11,8 @@
 #                                          mv revocation/revoked.txt.new revocation/revoked.txt
 #      (the server does not start without the file, and refuses every token while it is missing,
 #      malformed or without its last line "#end <number of entries>". To revoke: write the whole
-#      new list to revoked.txt.new, then mv it over revoked.txt. Never edit or append in place.)
+#      new list to revoked.txt.new, then mv it over revoked.txt. Never edit or append in place.
+#      The list is plain ASCII and must not be writable by group or others: keep mode 600.)
 #   4. cp env.example .env, fill it in, chmod 600 .env
 #   5. Edit hushsql.yaml: your tables, roles and users. Then chmod 644 hushsql.yaml (or 640/600 for uid 65532):
 #      the server refuses a policy that group or others can write, and one they can read if a password or

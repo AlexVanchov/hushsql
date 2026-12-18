@@ -24,7 +24,7 @@ func wantCode(t *testing.T, pol *policy.Policy, sql, code string) *Plan {
 	// The pass-through guard must agree on everything that is not about a table.
 	if len(plan.Tables) == 0 && code != CodeUnsupported {
 		g := ""
-		if r := Guard(sql); r != nil {
+		if _, r := Guard(sql); r != nil {
 			g = r.Code
 		}
 		if g != code {

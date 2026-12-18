@@ -198,7 +198,8 @@ roles:
 
 	for name, c := range map[string]struct{ doc, want string }{
 		"hardened":                   {doc(tlsOn, verify, "", hash), ""},
-		"backend required":           {doc(tlsOn, ", tls: {mode: required}", "", hash), ""},
+		"backend required":           {doc(tlsOn, ", tls: {mode: required}", "", hash), "does not verify the backend certificate"},
+		"backend required allowed":   {doc(tlsOn, ", tls: {mode: required}", "allow_unverified_backend: true", hash), ""},
 		"everything allowed":         {doc("", "", "allow_plaintext_clients: true, allow_plaintext_backend: true, allow_plaintext_passwords: true", plain), ""},
 		"optional TLS allowed":       {doc(tlsOptional, verify, "allow_plaintext_clients: true", hash), ""},
 		"no client TLS":              {doc("", verify, "allow_plaintext_passwords: true", plain), "clients may connect without TLS"},
@@ -265,6 +266,7 @@ func TestExamplePolicyPassesOnceFilledIn(t *testing.T) {
 	for _, f := range []string{"master.key", "auth.pub", "tls-cert.pem", "tls-key.pem", "backend-ca.pem"} {
 		writeFile(t, dir, f, "x", 0o600)
 	}
+	writeFile(t, dir, "revoked.txt", "#end 0\n", 0o600)
 	if _, err := LoadStrict(writeFile(t, dir, "p.yaml", doc, 0o600)); err != nil {
 		t.Fatalf("example with placeholders filled in: %v", err)
 	}

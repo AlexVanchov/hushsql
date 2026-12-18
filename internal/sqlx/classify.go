@@ -39,23 +39,18 @@ func Classify(sql string, pol *policy.Policy, schema SchemaFunc) (plan *Plan, er
 	if hasVersionComment(sql) {
 		return rejectPlan(unparseable("version comments are not allowed")), nil
 	}
-	r, hint := scanText(sql)
+	clean, hint, r := cleanText(sql)
 	if r != nil {
 		return rejectPlan(r), nil
 	}
-	p := parsers.Get().(*parser.Parser)
-	stmts, _, perr := p.ParseSQL(sql)
-	parsers.Put(p)
-	if perr != nil {
-		return rejectPlan(unparseable("statement could not be parsed")), nil
+	stmt, r := parseClean(clean)
+	if r != nil {
+		return rejectPlan(r), nil
 	}
-	if len(stmts) != 1 {
-		return rejectPlan(unparseable("exactly one statement is required")), nil
-	}
-	if odd := oddNames(stmts[0]); len(odd) > 0 {
+	if odd := oddNames(stmt); len(odd) > 0 {
 		shape = shapeHash(text, odd)
 	}
-	if tp, ok, terr := tokenPlan(stmts[0]); ok {
+	if tp, ok, terr := tokenPlan(stmt); ok {
 		if terr != nil {
 			return rejectPlan(terr.(*Reject)), nil
 		}
@@ -67,10 +62,10 @@ func Classify(sql string, pol *policy.Policy, schema SchemaFunc) (plan *Plan, er
 	if mentionsToken(text) > 0 {
 		return rejectPlan(unparseable("subject token used in an unsupported position")), nil
 	}
-	if r := reservedNames(stmts[0]); r != nil {
+	if r := reservedNames(stmt); r != nil {
 		return rejectPlan(r), nil
 	}
-	c = &classifier{pol: pol, schema: schema, stmt: stmts[0]}
+	c = &classifier{pol: pol, schema: schema, stmt: stmt, clean: clean}
 	plan, err = c.run()
 	if err != nil {
 		if r, ok := err.(*Reject); ok {
@@ -81,7 +76,7 @@ func Classify(sql string, pol *policy.Policy, schema SchemaFunc) (plan *Plan, er
 	if hint {
 		return rejectPlan(errAdmin), nil
 	}
-	if r := adminCheck(stmts[0]); r != nil {
+	if r := adminCheck(stmt); r != nil {
 		return rejectPlan(r), nil
 	}
 	return plan, nil
@@ -125,14 +120,48 @@ func isASCII(s string) bool {
 	return true
 }
 
-func parseOne(sql string) (ast.StmtNode, error) {
+// cleanText is the statement rebuilt from the parser's tokens: what is parsed and passed on (D184).
+func cleanText(sql string) (clean string, hint bool, rej *Reject) {
+	rej, hint = scanText(sql)
+	if rej != nil {
+		return "", false, rej
+	}
+	clean, h, rej := tokenText(sql)
+	if rej != nil {
+		return "", false, rej
+	}
+	// The rebuilt text must be its own rebuild: nothing left to skip.
+	if again, _, r := tokenText(clean); r != nil || again != clean {
+		return "", false, unparseable("statement could not be parsed")
+	}
+	return clean, hint || h, nil
+}
+
+// The parser reuses the list it returns: the statement is taken out before the parser is pooled.
+func parseClean(clean string) (ast.StmtNode, *Reject) {
 	p := parsers.Get().(*parser.Parser)
-	defer parsers.Put(p)
-	stmts, _, err := p.ParseSQL(sql)
-	if err != nil || len(stmts) != 1 {
+	stmts, _, err := p.ParseSQL(clean)
+	var stmt ast.StmtNode
+	if err == nil && len(stmts) == 1 {
+		stmt = stmts[0]
+	}
+	n := len(stmts)
+	parsers.Put(p)
+	if err != nil {
+		return nil, unparseable("statement could not be parsed")
+	}
+	if n != 1 {
+		return nil, unparseable("exactly one statement is required")
+	}
+	return stmt, nil
+}
+
+func parseOne(sql string) (ast.StmtNode, error) {
+	stmt, r := parseClean(sql)
+	if r != nil {
 		return nil, unparseable("statement could not be rewritten")
 	}
-	return stmts[0], nil
+	return stmt, nil
 }
 
 // plainString reports a string literal without a charset introducer.
@@ -163,6 +192,7 @@ type classifier struct {
 	pol    *policy.Policy
 	schema SchemaFunc
 	stmt   ast.StmtNode
+	clean  string // the text that was parsed (cleanText)
 	f      *facts
 	b      *builder
 	plan   *Plan
@@ -218,6 +248,7 @@ func (c *classifier) run() (*Plan, error) {
 			return nil, errSendMail
 		}
 		c.plan.Action = ActionPass
+		c.plan.Pass = c.clean
 		return c.plan, nil
 	}
 	for name := range c.touched {

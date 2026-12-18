@@ -89,6 +89,12 @@ func wantHSH(err error, code string) error {
 	return nil
 }
 
+// isHSH reports the server's own rejection, with any code.
+func isHSH(err error) bool {
+	var me *mysql.MyError
+	return errors.As(err, &me) && me.Code == mysql.ER_UNKNOWN_ERROR && strings.HasPrefix(me.Message, "HSH")
+}
+
 // wantCode requires a MySQL error with this number.
 func wantCode(err error, codes ...uint16) error {
 	var me *mysql.MyError
@@ -164,6 +170,10 @@ func main() {
 			// Only the cases of the second review.
 			registerSecond()
 			registerLockoutOpen()
+			runCases()
+			return
+		case "third":
+			registerThird()
 			runCases()
 			return
 		default:

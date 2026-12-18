@@ -50,18 +50,21 @@ type passThrough struct {
 	guard bool
 }
 
-func (p *passThrough) check(sql string) error {
+// check returns the text to send.
+func (p *passThrough) check(sql string) (string, error) {
 	if !p.guard {
-		return nil
+		return sql, nil
 	}
-	if r := sqlx.Guard(sql); r != nil {
-		return hshErr(r)
+	pass, r := sqlx.Guard(sql)
+	if r != nil {
+		return "", hshErr(r)
 	}
-	return nil
+	return pass, nil
 }
 
 func (p *passThrough) Query(sql string) (*mysql.Result, error) {
-	if err := p.check(sql); err != nil {
+	sql, err := p.check(sql)
+	if err != nil {
 		return nil, err
 	}
 	return p.be.Execute(sql)
@@ -72,7 +75,8 @@ func (p *passThrough) FieldList(table, wildcard string) ([]*mysql.Field, error) 
 }
 
 func (p *passThrough) Prepare(sql string) (*Prepared, error) {
-	if err := p.check(sql); err != nil {
+	sql, err := p.check(sql)
+	if err != nil {
 		return nil, err
 	}
 	st, err := p.be.Prepare(sql)

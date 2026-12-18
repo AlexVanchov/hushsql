@@ -55,6 +55,7 @@ type Server struct {
 	conns   map[net.Conn]*session
 	perUser map[string]int
 	preAuth map[string]int // connections per source that have not logged in
+	unauth  int            // their total
 	closed  bool
 	wg      sync.WaitGroup
 }
@@ -152,7 +153,16 @@ func (s *Server) Serve(ln net.Listener) error {
 			refuse(nc, mysql.ER_CON_COUNT_ERROR, CodeLimit+": resource limit exceeded: "+limitText["unauthenticated"])
 			continue
 		}
+		// Nor can several together: logged-in sessions keep the other slots.
+		if policy.Over(s.unauth+1, s.lim.MaxUnauthenticated) {
+			s.mu.Unlock()
+			metrics.ConnectionsRejected.Inc("limit")
+			metrics.LimitsHit.Inc("unauthenticated")
+			refuse(nc, mysql.ER_CON_COUNT_ERROR, CodeLimit+": resource limit exceeded: "+limitText["unauthenticated_total"])
+			continue
+		}
 		s.preAuth[src]++
+		s.unauth++
 		sess := &session{srv: s, stmts: map[*stmt.PreparedStmt]*Prepared{}, src: src,
 			nc: &clientConn{Conn: nc, writeTimeout: time.Duration(s.lim.ClientWriteTimeout)}}
 		s.conns[nc] = sess

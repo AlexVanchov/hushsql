@@ -340,3 +340,71 @@ Each test of this section was run against the code from before its fix and faile
 - The server does not start with `backend.tls.mode: required` or a negative `auth.max_failures` unless the matching `insecure.*` switch is set; with a user or role name that holds a control character; with a key file owned by a user other than its own or root; with an audit log path that is not a regular file.
 - Connections that have not logged in are limited to half of `max_connections` in total (`limits.max_unauthenticated`).
 - Link-local IPv6 clients share a failure counter per /64 and interface.
+
+## Fourth review
+
+A fourth review pass, read-only and again in a context without the history of the runs that wrote the code, read the state after the third review's fixes. It found no critical, high or medium issue. It listed four low and two informational items and asked for one more test. Each item was checked against the code first; all six were confirmed and fixed.
+
+### Findings
+
+- **1. A bare `@@` was sent to MySQL unread.** Severity: low. Status: confirmed, fixed.
+  - For `@@` followed by something that is no name, the parser's scanner returns a token with the text `@@` and the kind of the byte after it. `SELECT 1@@-1` was parsed as `1 - -1` and passed on as written; the same for `1@@+1`, `@@!1` and `@@~1`.
+  - Measured on MySQL 8.4: each of the four is answered with error 1064, directly and, before the fix, through the server. No statement was found that MySQL runs.
+  - Fix: D196.
+  - Tests: `TestFourthBareSystemVariableMarker`, `fourth:bare_system_variable_marker_rejected`.
+- **2. The shape was that of the client's text, not of the text that runs.** Severity: low. Status: confirmed, fixed.
+  - `SELECT a/*+/**/b FROM t` is sent as `SELECT a b FROM t`, and its shape still held the comment. One statement that runs could have any number of shapes: the registry grows in learn mode, a commented form of a learned statement is `HSH002` in enforce mode, and the audit entry does not name the shape of what ran.
+  - Fix: D197, with one exception made on purpose: text after a final semicolon (`SELECT 1; -- c`, `SELECT 1;` and a line break) still puts the semicolon into the shape, as before, so a statement sent with a final semicolon has one of two shapes. Without the exception a registry learned from a client that ends its statements with `;` and a line break would refuse them in enforce mode. Registries learned before stay valid for statements without comments: `TestFourthOrdinaryStatementsKeepTheirShape` compares the old and the new computation on 97 statements, and the registry the gates learn was compared before and after the change (below). The subject token is still taken by the server or the statement refused, with a comment between any two tokens (`TestFourthTokenIsNeverSentOn`, 15 statement forms with 10 kinds of gap at every position).
+  - Tests: `TestFourthShapeIsOfTheTextThatRuns`, `TestFourthOrdinaryStatementsKeepTheirShape`, `TestFourthTokenIsNeverSentOn`.
+- **3. A dropped comment after a dot made text the parser had refused into text it accepts.** Severity: low. Status: confirmed, fixed.
+  - `SELECT a./**/ FROM t` was rebuilt as `SELECT a. FROM t`, which the parser reads as the column `a`.`FROM` with the alias `t`: no table. MySQL reads a keyword after a dot and white space. The same text typed directly was accepted too.
+  - Measured on MySQL 8.4: `SELECT a. FROM t` is error 1064, directly and, before the fix, through the server; `SELECT a.FROM t` is error 1109 (a name, as the parser reads it). The gate 5 case runs ten forms of a gap before or after the dot (white space, a comment, a line comment) with two reserved words and two plain names, each a column of the table, through the server and directly, 40 statements: the 14 the server refuses are syntax errors for MySQL, and the 26 it lets through return MySQL's own row. No statement was found that MySQL runs against a table the server did not see.
+  - Fix: D198. `t . col`, `t. *` and a quoted name after the gap are still accepted.
+  - Tests: `TestFourthReservedWordAfterDotAndGap`, `fourth:reserved_word_after_dot_and_gap_rejected`.
+- **4. A failing `fstat` ended the process.** Severity: low. Status: confirmed, fixed.
+  - `fsafe.Open` used the file information before it looked at the error. On a stale NFS handle or an I/O error that is a nil pointer; the revocation list is reopened through this function whenever it changes.
+  - Fix: D199.
+  - Test: `TestFourthFailingStatIsAnError`, through a variable the test replaces; that variable was added first, and the test then ended in the panic.
+
+### Informational items
+
+- **5. `SET sql_mode = DEFAULT` after the backend's global mode changed.** The mode was checked when the session opened; `DEFAULT` takes the global mode of the moment. Status: fixed (D200). Tests: `TestFourthSQLModeIsCheckedAgainAfterSet`, as text and prepared, seven ways to write the assignment; `TestFourthSetsSQLMode`. Not run against MySQL: it would need `SET GLOBAL sql_mode` on the server every other session of the gate uses.
+- **6. `SELECT 1 ;;` was sent with both semicolons.** So was `;SELECT 1`. MySQL 8.4 runs `SELECT 1 ;;` (measured through the server before the fix). Status: fixed (D201). Drivers that end a statement with one semicolon are not affected; the compatibility suites pass unchanged. Tests: `TestFourthOneSemicolonAtTheEnd`, `fourth:one_semicolon_at_the_end`.
+
+### The byte comparison (asked for by the review)
+
+- The third review's comparison with MySQL uses strings of up to three bytes. `fourth:literals_arrive_byte_for_byte` (gate 5, D202) checks what the rebuild does to data. It writes 233 literals as text through the server into an unprotected table with `LONGBLOB`, `VARBINARY` and utf8mb4 `LONGTEXT` columns: every backslash escape in both quote styles (`\%` and `\_` keep their backslash), doubled quotes, empty strings, all 256 byte values as `_binary'…'`, `X'…'`, `x'…'` and `0x…`, bit literals, `_binary`, `_utf8mb4` and `_latin1` introducers, `N'…'`, adjacent strings with white space, comments or nothing between them, four-byte UTF-8, text that would be a comment or a hint outside quotes, question marks, a 1 MiB literal in two forms, and one statement of exactly `max_query_bytes` (4,194,304 bytes; one byte more is `HSH008`). Each row is then read as HEX on a direct MySQL connection and compared with the value written out in the test, read again through the server, and each literal is also selected without a table through the server and directly.
+- Result: no difference in any row, on the server from before this review's fixes and after them.
+- Three literals are refused by the server (`HSH004`) although MySQL takes them: `'/*! x */'` and `'/*M! x */'`, because the version comment check looks at the whole text, quoted or not, and `_utf8mb4'a' 'b'`, which the parser does not read. The case records them as refused. They fail closed.
+- `fourth:quoted_names_keep_their_bytes`: 23 column aliases in backticks with spaces, quotes, comment text, a doubled backtick, `?`, `;` and non-ASCII characters come back named as MySQL names them. MySQL keeps names in utf8mb3 and turns a four-byte character into `?`, with and without the server.
+- `fourth:placeholders_next_to_question_marks_in_text`: prepared statements with `?` inside strings, a quoted name, block, line and `#` comments next to three real parameters report three parameters and bind them in order; a prepared insert of all 256 byte values and a four-byte character is read back as HEX from MySQL, then through the server.
+
+### The lexing test after these fixes
+
+- `TestThirdExhaustive`, five bytes: 25,729,836 statements, 1,958,731 accepted (1,966,101 before: statements with a semicolon that is not the last token are refused now), none failed. The check also requires that the rebuilt text holds no bare `@@` and no semicolon before its end. The seeds got the statements of this review.
+- `FuzzLexing` after the fixes: 6 minutes, 3.0 million inputs, nothing found.
+- The shape registry the gates learn (`shapes.json` after gate 6) was compared between a full run of the code from before these fixes and a run after them. Before: 512 shapes for the role `app`, 23, 31, 31 and 2 for the others. After: every one of them again, except one of `app`, `select ? ; ;`, the shape of statements with several semicolons, which are refused now; and 22 more for `app`, in a run that also holds this review's cases.
+
+### Tests seen failing first
+
+Each test of this section was run against the code from before its fix and failed there, with these exceptions:
+
+- `TestFourthOrdinaryStatementsKeepTheirShape` and `TestFourthTokenIsNeverSentOn` hold properties the change must keep. They passed before and pass after.
+- `TestFourthSetsSQLMode` tests a function that is new.
+- `TestFourthFailingStatIsAnError` needs the variable described above.
+- Of the black-box cases, `fourth:bare_system_variable_marker_rejected`, `fourth:reserved_word_after_dot_and_gap_rejected` and `fourth:one_semicolon_at_the_end` were run against the server from before the fixes (a full gate 6 run of that code, which passed) and failed there. The three data cases passed there, as they should: they found nothing to fix.
+
+### Changes a client or operator can see
+
+- Rejected now (`HSH004`): a `@@` that names no variable; a reserved word after a dot and white space or a comment (`a. FROM`); a semicolon anywhere but at the end of the statement, and more than one. MySQL answers the first two with a syntax error; it runs `SELECT 1 ;;`.
+- The shape of a statement no longer depends on comments in the client's text, with the one exception of text after a final semicolon (finding 2). A registry in enforce mode accepts a learned statement with a comment added; it no longer holds the commented form as a shape of its own. Shapes of statements without comments are unchanged, so a registry learned before needs no new learn run for them.
+- After a `SET` that names `sql_mode` the server reads the backend's mode again (one more round trip). `SHOW WARNINGS` after such a `SET` is empty; the warning count in the reply to the `SET` is unchanged. If the backend's global mode has been changed to one outside the list and the session sets `sql_mode = DEFAULT`, the statement is answered with `HSH004` and the connection is closed.
+- A revocation list or key file whose `fstat` fails is an error for that load, not the end of the process.
+
+### Left open
+
+- A statement sent with a final semicolon has one of two shapes, depending on whether text follows the semicolon (finding 2, D197).
+- The review asked that a string holding `/*! */` arrives unchanged. It does not arrive at all: the version comment check refuses `/*!`, `/*M!` and `/*T!` anywhere in the text, inside quotes too (`HSH004`). That was so before this review and is not changed in this round; the test's generated data avoids `!` for the same reason.
+- `SELECT @ a` (an `@` with an empty name) is accepted; MySQL 8.4 and the parser both read a user variable with an empty name, and MySQL returns NULL. No difference, no change.
+- The reserved words of D198 are the parser's. A word reserved only in MySQL passes the server after a dot and a gap and gets MySQL's syntax error.
+- What the third review's notes say about the limits of the lexing test still holds: the two lexers have to agree inside tokens, and the grammar is not compared. The byte comparison adds evidence for string literals; it is a fixed list, not a proof.

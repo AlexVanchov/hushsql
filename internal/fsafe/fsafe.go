@@ -23,8 +23,12 @@ func Open(path string, deny os.FileMode) (*os.File, os.FileInfo, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	fi, err := f.Stat()
-	if err == nil && !fi.Mode().IsRegular() {
+	fi, err := fstat(f)
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() {
 		err = fmt.Errorf("%s is not a regular file", path)
 	}
 	if err == nil && fi.Mode().Perm()&deny != 0 {
@@ -40,6 +44,9 @@ func Open(path string, deny os.FileMode) (*os.File, os.FileInfo, error) {
 	}
 	return f, fi, nil
 }
+
+// A seam for the test of a failing fstat.
+var fstat = (*os.File).Stat
 
 // The server itself or root: any other owner can change the mode back.
 func trustedOwner(owner, euid uint32) bool { return owner == euid || owner == 0 }

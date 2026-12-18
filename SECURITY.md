@@ -72,7 +72,7 @@ Can:
 
 Cannot:
 
-- get a sensitive value in plaintext, through any statement form the tests and the three reviews covered;
+- get a sensitive value in plaintext, through any statement form the tests and the four reviews covered;
 - reach `mysql`, `performance_schema`, `sys`, the process list, global variables or files on the MySQL host. The proxy rejects these (`HSH007`) and the backend account has no privilege for them;
 - in enforce mode, run a statement whose shape was not learned.
 

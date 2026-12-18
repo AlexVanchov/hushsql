@@ -97,3 +97,29 @@ func TestThirdTrustedOwner(t *testing.T) {
 		t.Errorf("through a symbolic link: %v", err)
 	}
 }
+
+// A failing fstat (stale NFS handle, EIO) is an error, not a panic.
+func TestFourthFailingStatIsAnError(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "k")
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fstat = func(*os.File) (os.FileInfo, error) { return nil, syscall.ESTALE }
+	defer func() { fstat = (*os.File).Stat }()
+	for _, deny := range []os.FileMode{0o077, 0o022} {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("deny %o: panic: %v", deny, r)
+				}
+			}()
+			f, fi, err := Open(p, deny)
+			if err == nil || f != nil || fi != nil {
+				t.Errorf("deny %o: opened: %v", deny, err)
+			}
+		}()
+	}
+	if _, err := ReadPrivate(p); err == nil {
+		t.Error("read after a failing fstat")
+	}
+}

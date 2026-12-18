@@ -40,8 +40,8 @@ func findLexFields[T any](func(*T) int) (f lexFields) {
 	return lexFields{ok: true, reader: r.Index[0], pos: p.Index[0], offset: o.Index[0], symbolO: so.Index[0]}
 }
 
-// span: sql[gap:start] is what the scanner skipped, sql[start:end] the token.
-type span struct{ gap, start, end int }
+// span: sql[gap:start] is what the scanner skipped, sql[start:end] the token of this kind.
+type span struct{ gap, start, end, kind int }
 
 // lexSpans fails when the token positions cannot be read or make no sense.
 func lexSpans(sql string) (spans []span, ok bool) {
@@ -73,7 +73,7 @@ func lexWith[T any](sql string, sc *parser.Scanner, lex func(*T) int) ([]span, b
 		if s < prev || e <= s || e > len(sql) || len(spans) >= maxTokens {
 			return nil, false
 		}
-		spans = append(spans, span{gap: prev, start: s, end: e})
+		spans = append(spans, span{gap: prev, start: s, end: e, kind: tok})
 		prev = e
 	}
 }
@@ -110,8 +110,16 @@ func tokenText(sql string) (out string, hint bool, rej *Reject) {
 			for _, h := range cappingHints {
 				hint = hint || strings.Contains(l, h)
 			}
-		} else if !tokenOK(tok) {
+		} else if !tokenOK(tok, sp.kind) {
 			return "", false, unparseable("character not allowed outside quotes")
+		}
+		// MySQL reads a keyword after a dot and a gap, the parser a name.
+		if i > 0 && gap != "" && spans[i-1].kind == '.' && reservedWords[strings.ToUpper(tok)] {
+			return "", false, unparseable("statement could not be parsed")
+		}
+		// The parser skips empty statements: only the end may hold a semicolon.
+		if sp.kind == ';' && i != len(spans)-1 {
+			return "", false, unparseable("exactly one statement is required")
 		}
 		b.WriteString(tok)
 		last = tok[len(tok)-1]
@@ -139,8 +147,23 @@ func printable(s string, space bool) bool {
 	return true
 }
 
+// reservedWords are the parser's; MySQL's own list differs by a few words, which it answers with a syntax error.
+var reservedWords = func() map[string]bool {
+	m := map[string]bool{}
+	for _, k := range parser.Keywords {
+		if k.Reserved {
+			m[strings.ToUpper(k.Word)] = true
+		}
+	}
+	return m
+}()
+
 // tokenOK: printable ASCII, or quoted from the first quote to the end after a known prefix.
-func tokenOK(tok string) bool {
+func tokenOK(tok string, kind int) bool {
+	// A one-byte kind is that byte: for a bare "@@" the scanner reports the byte after it.
+	if kind < 256 && (len(tok) != 1 || int(tok[0]) != kind) {
+		return false
+	}
 	q := strings.IndexAny(tok, "'\"`")
 	if q < 0 {
 		return printable(tok, false)

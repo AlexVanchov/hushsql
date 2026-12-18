@@ -176,6 +176,10 @@ func main() {
 			registerThird()
 			runCases()
 			return
+		case "fourth":
+			registerFourth()
+			runCases()
+			return
 		default:
 			err = fmt.Errorf("unknown mode %q", os.Args[1])
 		}

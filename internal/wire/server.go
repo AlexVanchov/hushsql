@@ -502,7 +502,8 @@ func (s *session) HandleQuery(q string) (*mysql.Result, error) {
 	if policy.Over(len(q), s.srv.lim.MaxQueryBytes) {
 		return s.result(nil, limitErr("query_bytes"))
 	}
-	return s.result(s.eng.Query(q))
+	r, err := s.eng.Query(q)
+	return s.modeAfter(sqlx.SetsSQLMode(q), r, err)
 }
 
 func (s *session) HandleFieldList(table, wildcard string) ([]*mysql.Field, error) {
@@ -542,6 +543,7 @@ func (s *session) HandleStmtPrepare(q string) (int, int, any, error) {
 		RawParamFields:  p.ParamFields,
 		RawColumnFields: p.ColumnFields,
 	}
+	p.Mode = sqlx.SetsSQLMode(q)
 	s.stmts[ps] = p
 	return p.Params, p.Columns, ps, nil
 }
@@ -555,7 +557,8 @@ func (s *session) HandleStmtExecute(ctx any, _ string, args []any) (*mysql.Resul
 	if p == nil {
 		return nil, mysql.NewDefaultError(mysql.ER_UNKNOWN_STMT_HANDLER, 1, "?", "stmt_execute")
 	}
-	return s.result(s.eng.Execute(p, args))
+	r, err := s.eng.Execute(p, args)
+	return s.modeAfter(p.Mode, r, err)
 }
 
 func (s *session) HandleStmtClose(ctx any) error {

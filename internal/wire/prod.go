@@ -512,6 +512,20 @@ func (s *session) checkMode() error {
 
 var backendModeOnce sync.Once
 
+// modeAfter: DEFAULT takes the backend's global mode as it is now, so a SET of sql_mode is followed by a new read (D200).
+func (s *session) modeAfter(set bool, r *mysql.Result, err error) (*mysql.Result, error) {
+	r, err = s.result(r, err)
+	if !set || s.broken || s.be == nil {
+		return r, err
+	}
+	if merr := s.checkMode(); merr != nil {
+		// The session may be in a mode the parser does not share: it ends here.
+		s.broken = true
+		return nil, merr
+	}
+	return r, err
+}
+
 // acquire opens the session's backend connection with the client's flags.
 func (s *session) acquire(db string) error {
 	var caps uint32 = mysql.CLIENT_SESSION_TRACK

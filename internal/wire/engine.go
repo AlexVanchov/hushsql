@@ -18,6 +18,8 @@ type Prepared struct {
 	ParamFields  [][]byte
 	ColumnFields [][]byte
 	Handle       any
+	// Mode: a SET that names sql_mode; the backend's mode is read again after each execution.
+	Mode bool
 }
 
 // Engine executes one session's statements. Every COM_QUERY, COM_FIELD_LIST

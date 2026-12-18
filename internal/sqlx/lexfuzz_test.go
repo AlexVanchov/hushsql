@@ -94,6 +94,10 @@ func checkLexing(sql string) (bool, error) {
 		if strings.HasPrefix(tok, "/*+") {
 			code = ""
 		}
+		// Fourth review: no bare "@@", and a semicolon only at the end.
+		if tok == "@@" || (tok == ";" && i != len(ps)-1) {
+			return true, fmt.Errorf("rebuilt text %q: token %q at %d", pass, tok, sp.start)
+		}
 		if strings.Contains(code, "--") || strings.Contains(code, "/*") || strings.ContainsAny(code, "#\x00") || !isASCII(code) {
 			return true, fmt.Errorf("rebuilt text %q: token %q", pass, tok)
 		}
@@ -133,6 +137,8 @@ var lexSeeds = append([]string{
 	"SELECT 1 -- c\n --\xA0x", "SELECT `a` FROM t WHERE b = 1 --\xA0 OR 1=1", "SET @a = 1 --\xA0x", "SELECT 1;", "SELECT 1; SELECT 2", "SELECT 1 FROM t WHERE 1 MEMBER OF (a)",
 	"SELECT a->'$.b', a->>'$.c' FROM t", "SELECT 1 -- '\n+ 1", "SELECT 1 # '\n+ 1", "SELECT 1 /* ' */ + 1", "SELECT '/*' , 1 , '*/'", "SELECT 1 /* -- */ + 1",
 	"SELECT 1 -- /*\n+ 1 -- */", "SELECT 1 # --\n- -1", "INSERT INTO t (a) VALUES ('\xC3\xA9')", "SELECT COUNT(*) FROM t", "SELECT 1e3, .5, 5., 0x1F, 1.e1, 1a FROM t",
+	"SELECT 1@@-1", "SELECT @@~1", "SELECT a@@", "SELECT a. FROM t", "SELECT a./**/ FROM t", "SELECT a . FROM t", "SELECT a.FROM t", "SELECT a. b FROM t",
+	"SELECT 1 ;;", ";SELECT 1", "SELECT 1; ;", "SELECT a/*+/**/b FROM t", "SET sql_mode = DEFAULT",
 	"SELECT a.b, a . b, `a`.`b`, a.`b` FROM a", "SELECT 1 <=> 2, 1 != 2, 1 <> 2, 1 := 2, a || b, a && b", "SELECT '\\", "SELECT 'a\\", "SELECT ''''", "SELECT '''",
 }, thirdExploits...)
 

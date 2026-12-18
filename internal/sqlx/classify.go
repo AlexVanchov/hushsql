@@ -43,6 +43,9 @@ func Classify(sql string, pol *policy.Policy, schema SchemaFunc) (plan *Plan, er
 	if r != nil {
 		return rejectPlan(r), nil
 	}
+	// The shape of the text that runs (D184), not of what the client wrote around it.
+	text = ShapeText(shapeSource(sql, clean))
+	shape = shapeHash(text, nil)
 	stmt, r := parseClean(clean)
 	if r != nil {
 		return rejectPlan(r), nil
@@ -80,6 +83,14 @@ func Classify(sql string, pol *policy.Policy, schema SchemaFunc) (plan *Plan, er
 		return rejectPlan(r), nil
 	}
 	return plan, nil
+}
+
+// shapeSource keeps registries learned before D197 valid: text after a final semicolon has always put it into the shape.
+func shapeSource(sql, clean string) string {
+	if strings.HasSuffix(clean, ";") && !strings.HasSuffix(sql, ";") {
+		return clean + " "
+	}
+	return clean
 }
 
 // reservedNames rejects user variables the server uses or that MySQL may

@@ -39,6 +39,19 @@ func AllowedSQLMode(v string) bool {
 	return true
 }
 
+// SetsSQLMode reports a SET whose text holds sql_mode: only SET assigns it, and the name cannot be written another way.
+func SetsSQLMode(sql string) bool {
+	const name = "sql_mode"
+	for i := 0; i+len(name) <= len(sql); i++ {
+		if sql[i]|0x20 == 's' && strings.EqualFold(sql[i:i+len(name)], name) {
+			spans, ok := lexSpans(sql)
+			// Text that does not scan is not sent; in doubt the mode is read.
+			return !ok || len(spans) == 0 || strings.EqualFold(sql[spans[0].start:spans[0].end], "SET")
+		}
+	}
+	return false
+}
+
 // checkSet applies D33 and rejects the subject token in any SET that is
 // not a lone assignment of it (D37).
 func checkSet(s *ast.SetStmt) error {
@@ -168,7 +181,7 @@ func checkSQLMode(e ast.ExprNode) error {
 	bad := unparseable("sql_mode value not allowed")
 	switch x := e.(type) {
 	case *ast.DefaultExpr:
-		// The backend's global mode: checked when the session opens.
+		// The backend's global mode: checked when the session opens and after the statement.
 		return nil
 	case *driver.ValueExpr:
 		if !plainString(x) {

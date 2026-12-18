@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/AlexVanchov/hushsql/internal/fsafe"
+	"io"
 	"log/slog"
 	"net"
 	"sync"
@@ -157,6 +158,26 @@ type clientConn struct {
 	net.Conn
 	tls          atomic.Bool
 	writeTimeout time.Duration
+}
+
+// Close ends the write side only: a full close with unread input resets the answer away.
+func (c *clientConn) Close() error {
+	if hc, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return hc.CloseWrite()
+	}
+	return c.Conn.Close()
+}
+
+// Bounds for reading off the rest of a refused packet before the close.
+const (
+	lingerBytes = 64 << 20
+	lingerTime  = 5 * time.Second
+)
+
+// linger discards what the client is still sending, within the bounds.
+func (c *clientConn) linger() {
+	_ = c.Conn.SetReadDeadline(time.Now().Add(lingerTime))
+	_, _ = io.CopyN(io.Discard, c.Conn, lingerBytes)
 }
 
 func (c *clientConn) Write(b []byte) (int, error) {
@@ -577,7 +598,8 @@ func (s *session) drain() {
 	defer s.stMu.Unlock()
 	s.draining = true
 	if !s.busy {
-		_ = s.nc.Close()
+		// The half close of clientConn would not end the read.
+		_ = s.nc.Conn.Close()
 	}
 }
 

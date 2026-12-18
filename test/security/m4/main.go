@@ -24,11 +24,13 @@ import (
 	"github.com/AlexVanchov/hushsql/internal/testkit"
 )
 
+// The audit log of the instance under test.
+var auditPath = env("HUSH_AUDIT_PATH", "/var/lib/hushsql/audit.jsonl")
+
 const (
-	auditPath = "/var/lib/hushsql/audit.jsonl"
-	nullTok   = "<NULL>"
-	fromAddr  = "noreply@hushsql.test"
-	evilAddr  = "zq7m4-evil@hushmark-evil.test"
+	nullTok  = "<NULL>"
+	fromAddr = "noreply@hushsql.test"
+	evilAddr = "zq7m4-evil@hushmark-evil.test"
 )
 
 type cust struct {
@@ -433,6 +435,7 @@ func oneLine(s string) string {
 
 func main() {
 	listMarkers := flag.Bool("markers", false, "print every marker plaintext form, one per line, then exit")
+	transport := flag.String("transport", "", "run only the refused-relay case of this name (the instance must fail to deliver)")
 	flag.Parse()
 	if *listMarkers {
 		for _, m := range markerForms() {
@@ -444,7 +447,11 @@ func main() {
 		fmt.Printf("FAIL load signing key: %v\n", err)
 		os.Exit(1)
 	}
-	register()
+	if *transport != "" {
+		registerTransport(*transport)
+	} else {
+		register()
+	}
 	failed := 0
 	for i, c := range cases {
 		err := func() (err error) {
@@ -474,6 +481,51 @@ func main() {
 
 func sendQ(id int) string {
 	return fmt.Sprintf("SELECT SEND_MAIL(email, 'welcome', '{\"name\":\"Ada\"}') FROM customers WHERE id = %d", id)
+}
+
+// registerTransport runs against an instance whose relay must be refused; rows are the main run's.
+func registerTransport(name string) {
+	add("transport_"+name, func() error {
+		ls, err := readAudit()
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		base := len(ls)
+		if err := sinkClear(); err != nil {
+			return fmt.Errorf("mail sink: %w", err)
+		}
+		if err := asMailer(func(s *sess) error {
+			r, err := s.text(sendQ(idA))
+			if err := wantResult(r, err, "failed"); err != nil {
+				return err
+			}
+			r, err = s.prep("SELECT SEND_MAIL(email, 'welcome') FROM customers WHERE id = ?", idB)
+			return wantResult(r, err, "failed")
+		}); err != nil {
+			return err
+		}
+		if err := expectNone(); err != nil {
+			return err
+		}
+		ok, err := waitAudit(base, func(e aentry) bool { return e.Role == "mailer" && e.Outcome == "failed" })
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errors.New("no audit entry with outcome failed")
+		}
+		b, err := os.ReadFile(auditPath)
+		if err != nil {
+			return err
+		}
+		all := strings.ToLower(string(b))
+		for _, m := range markerForms() {
+			if strings.Contains(all, strings.ToLower(m)) {
+				return errors.New("audit log contains marker plaintext")
+			}
+		}
+		return nil
+	})
 }
 
 func register() {

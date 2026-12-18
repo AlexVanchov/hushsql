@@ -4,8 +4,12 @@ package actions
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"log/slog"
 	"mime"
 	"net"
 	"net/mail"
@@ -14,10 +18,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/AlexVanchov/hushsql/internal/fsafe"
 	"github.com/AlexVanchov/hushsql/internal/policy"
 )
 
-const sendTimeout = 10 * time.Second
+const defaultTimeout = 10 * time.Second
 
 var (
 	errSend     = errors.New("actions: send failed")
@@ -30,6 +35,11 @@ var (
 type Mailer struct {
 	host      string
 	from      string
+	mode      string
+	tls       *tls.Config // nil: plain SMTP
+	username  string
+	password  string
+	timeout   time.Duration
 	templates map[string]policy.Template
 }
 
@@ -37,14 +47,48 @@ func NewMailer(cfg policy.SMTP) (*Mailer, error) {
 	if strings.TrimSpace(cfg.Host) == "" {
 		return nil, errors.New("actions: smtp host is required")
 	}
-	if _, _, err := net.SplitHostPort(cfg.Host); err != nil {
+	name, _, err := net.SplitHostPort(cfg.Host)
+	if err != nil {
 		return nil, errors.New("actions: smtp host must be host:port")
 	}
 	from, err := bareAddress(cfg.From)
 	if err != nil {
 		return nil, errors.New("actions: smtp from is invalid")
 	}
-	m := &Mailer{host: cfg.Host, from: from, templates: map[string]policy.Template{}}
+	m := &Mailer{host: cfg.Host, from: from, mode: cfg.TLS, username: cfg.Username, password: cfg.Password,
+		timeout: time.Duration(cfg.Timeout), templates: map[string]policy.Template{}}
+	if m.timeout <= 0 {
+		m.timeout = defaultTimeout
+	}
+	switch cfg.TLS {
+	case "", policy.SMTPTLSNone:
+		m.mode = policy.SMTPTLSNone
+		if cfg.Username != "" || cfg.Password != "" || cfg.CA != "" || cfg.ServerName != "" {
+			return nil, errors.New("actions: smtp login and certificate settings need tls")
+		}
+	case policy.SMTPTLSStartTLS, policy.SMTPTLSImplicit:
+		if (cfg.Username == "") != (cfg.Password == "") {
+			return nil, errors.New("actions: smtp needs both username and password")
+		}
+		m.tls = &tls.Config{MinVersion: tls.VersionTLS12, ServerName: name}
+		if cfg.ServerName != "" {
+			m.tls.ServerName = cfg.ServerName
+		}
+		// Without a CA file the system roots decide.
+		if cfg.CA != "" {
+			data, err := fsafe.ReadPrivate(cfg.CA)
+			if err != nil {
+				return nil, fmt.Errorf("actions: smtp ca: %w", err)
+			}
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(data) {
+				return nil, errors.New("actions: smtp ca holds no certificate")
+			}
+			m.tls.RootCAs = pool
+		}
+	default:
+		return nil, errors.New("actions: smtp tls is not starttls, implicit or none")
+	}
 	for name, t := range cfg.Templates {
 		if t != nil {
 			m.templates[name] = *t
@@ -134,46 +178,107 @@ func (m *Mailer) Send(to, template string, vars map[string]string) error {
 	msg.WriteString("Content-Transfer-Encoding: 8bit\r\n\r\n")
 	msg.WriteString(crlf(body))
 	msg.WriteString("\r\n")
-	if deliver(m.host, m.from, rcpt, msg.Bytes()) != nil {
+	if stage := m.deliver(rcpt, msg.Bytes()); stage != "" {
+		// The step only: relay answers can quote the recipient.
+		slog.Warn("mail not sent", "step", stage)
 		return errSend
 	}
 	return nil
 }
 
-func deliver(host, from, rcpt string, msg []byte) error {
-	deadline := time.Now().Add(sendTimeout)
-	conn, err := net.DialTimeout("tcp", host, sendTimeout)
+// plainAuth: net/smtp's own allows plaintext to localhost; deliver uses this over TLS only.
+type plainAuth struct{ username, password string }
+
+func (a plainAuth) Start(*smtp.ServerInfo) (string, []byte, error) {
+	return "PLAIN", []byte("\x00" + a.username + "\x00" + a.password), nil
+}
+
+func (a plainAuth) Next(_ []byte, more bool) ([]byte, error) {
+	if more {
+		return nil, errors.New("unexpected server challenge")
+	}
+	return nil, nil
+}
+
+// deliver returns the step that failed, or "" when the relay accepted the message.
+func (m *Mailer) deliver(rcpt string, msg []byte) string {
+	conn, err := net.DialTimeout("tcp", m.host, m.timeout)
 	if err != nil {
-		return err
+		return "connect"
 	}
 	defer conn.Close()
-	if err := conn.SetDeadline(deadline); err != nil {
-		return err
+	// One deadline for the whole delivery, TLS handshake included.
+	if err := conn.SetDeadline(time.Now().Add(m.timeout)); err != nil {
+		return "connect"
 	}
-	h, _, _ := net.SplitHostPort(host)
+	encrypted := false
+	if m.mode == policy.SMTPTLSImplicit {
+		tc := tls.Client(conn, m.tls.Clone())
+		if err := tc.Handshake(); err != nil {
+			return "tls"
+		}
+		conn, encrypted = tc, true
+	}
+	h, _, _ := net.SplitHostPort(m.host)
 	c, err := smtp.NewClient(conn, h)
 	if err != nil {
-		return err
+		return "greeting"
 	}
 	defer c.Close()
 	if err := c.Hello("hushsql"); err != nil {
-		return err
+		return "hello"
 	}
-	if err := c.Mail(from); err != nil {
-		return err
+	if m.mode == policy.SMTPTLSStartTLS {
+		// No downgrade: a relay that does not offer STARTTLS gets no mail.
+		if ok, _ := c.Extension("STARTTLS"); !ok {
+			return "starttls-not-offered"
+		}
+		if err := c.StartTLS(m.tls.Clone()); err != nil {
+			return "tls"
+		}
+		_, encrypted = c.TLSConnectionState()
+	}
+	if m.tls != nil && !encrypted {
+		return "tls"
+	}
+	if m.username != "" {
+		if !encrypted {
+			return "auth"
+		}
+		if ok, mechs := c.Extension("AUTH"); !ok || !hasWord(mechs, "PLAIN") {
+			return "auth-not-offered"
+		}
+		if err := c.Auth(plainAuth{m.username, m.password}); err != nil {
+			return "auth"
+		}
+	}
+	if err := c.Mail(m.from); err != nil {
+		return "mail-from"
 	}
 	if err := c.Rcpt(rcpt); err != nil {
-		return err
+		return "rcpt-to"
 	}
 	w, err := c.Data()
 	if err != nil {
-		return err
+		return "data"
 	}
 	if _, err := w.Write(msg); err != nil {
-		return err
+		return "data"
 	}
 	if err := w.Close(); err != nil {
-		return err
+		return "data"
 	}
-	return c.Quit()
+	if err := c.Quit(); err != nil {
+		return "quit"
+	}
+	return ""
+}
+
+func hasWord(list, word string) bool {
+	for _, w := range strings.Fields(list) {
+		if strings.EqualFold(w, word) {
+			return true
+		}
+	}
+	return false
 }

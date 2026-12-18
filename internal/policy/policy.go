@@ -105,9 +105,16 @@ type Audit struct {
 }
 
 type SMTP struct {
-	Host      string               `yaml:"host"`
-	From      string               `yaml:"from"`
-	Templates map[string]*Template `yaml:"templates"`
+	Host string `yaml:"host"`
+	From string `yaml:"from"`
+	// Transport to the relay; see prod.go for defaults and validation.
+	TLS        string               `yaml:"tls"`
+	CA         string               `yaml:"ca"`
+	ServerName string               `yaml:"server_name"`
+	Username   string               `yaml:"username"`
+	Password   string               `yaml:"password"`
+	Timeout    Duration             `yaml:"timeout"`
+	Templates  map[string]*Template `yaml:"templates"`
 }
 
 type Template struct {

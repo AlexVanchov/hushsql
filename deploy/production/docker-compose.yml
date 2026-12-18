@@ -1,5 +1,6 @@
 # HushSQL for operators: the proxy only, in front of a MySQL you run elsewhere.
-# Experimental and unaudited software: read README.md ("Known gaps") and REPORT.md first.
+# Hardened and tested, but not independently audited. Use with real personal data only after your own
+# security review: read README.md ("Known gaps") and REPORT.md first.
 #
 # Before the first start:
 #   1. Create the backend account:         backend-account.sql
@@ -59,6 +60,10 @@ services:
       HUSHSQL_TOKEN_ISSUER: ${HUSHSQL_TOKEN_ISSUER:?set HUSHSQL_TOKEN_ISSUER in .env}
       HUSHSQL_TOKEN_AUDIENCE: ${HUSHSQL_TOKEN_AUDIENCE:?set HUSHSQL_TOKEN_AUDIENCE in .env}
       HUSHSQL_APP_PASSWORD_HASH: ${HUSHSQL_APP_PASSWORD_HASH:?set HUSHSQL_APP_PASSWORD_HASH in .env}
+      # Only with the smtp section of hushsql.yaml (SEND_MAIL):
+      # HUSHSQL_SMTP_ADDR: ${HUSHSQL_SMTP_ADDR:?set HUSHSQL_SMTP_ADDR in .env}
+      # HUSHSQL_SMTP_USER: ${HUSHSQL_SMTP_USER:?set HUSHSQL_SMTP_USER in .env}
+      # HUSHSQL_SMTP_PASSWORD: ${HUSHSQL_SMTP_PASSWORD:?set HUSHSQL_SMTP_PASSWORD in .env}
     secrets:
       - master.key
       - audit.key
@@ -66,6 +71,7 @@ services:
       - tls-cert.pem
       - tls-key.pem
       - backend-ca.pem
+      # - smtp-ca.pem
     volumes:
       - ./hushsql.yaml:/etc/hushsql/hushsql.yaml:ro
       # The directory, not the file: a list replaced by rename must become visible.
@@ -104,6 +110,8 @@ secrets:
     file: ./secrets/tls-key.pem
   backend-ca.pem:            # CA that signed the MySQL server certificate
     file: ./secrets/backend-ca.pem
+  # smtp-ca.pem:             # CA that signed the mail relay's certificate (the image holds no system roots)
+  #   file: ./secrets/smtp-ca.pem
 
 volumes:
   hushsql-data:

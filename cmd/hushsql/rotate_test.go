@@ -2,12 +2,18 @@ package main
 
 import (
 	"bytes"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/server"
 
 	"github.com/AlexVanchov/hushsql/internal/audit"
+	"github.com/AlexVanchov/hushsql/internal/backend"
 	"github.com/AlexVanchov/hushsql/internal/crypt"
 	"github.com/AlexVanchov/hushsql/internal/policy"
 	"github.com/AlexVanchov/hushsql/internal/rotate"
@@ -89,7 +95,7 @@ func TestRotateConfigErrors(t *testing.T) {
 		"current not in":     {doc("{ring: {1: "+k1+"}, current: 2}", tables), "not in keys.ring"},
 	} {
 		var out bytes.Buffer
-		code, err := runRotate(&out, c.path, rotate.Filter{}, rotate.Options{}, true)
+		code, err := runRotate(&out, c.path, rotate.Filter{}, rotate.Options{}, true, "")
 		if code != 1 || err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: code %d, err %v", name, code, err)
 		}
@@ -106,9 +112,6 @@ func TestRotateAuditLog(t *testing.T) {
 	rec, err := openRotateAudit(pol)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if _, err := openRotateAudit(pol); err == nil || !strings.Contains(err.Error(), "another rotate run") {
-		t.Fatalf("a second run got the log: %v", err)
 	}
 	for _, o := range []string{"rotate:start", "rotate:complete rotated=2 superseded=0 failed=0 remaining=0"} {
 		if err := rec.append([]string{"db.customers"}, o); err != nil {
@@ -152,5 +155,117 @@ func TestRotateAuditLog(t *testing.T) {
 	os.WriteFile(pol.Audit.Key, master, 0o600)
 	if _, err := openRotateAudit(pol); err == nil {
 		t.Fatal("the master key was accepted as audit key")
+	}
+}
+
+// A writing run takes its lock before it connects, with or without an audit log.
+func TestRotateLock(t *testing.T) {
+	dir := t.TempDir()
+	k1 := genKey(t, dir, "1.key")
+	n := 0
+	doc := func(extra string) string {
+		n++
+		p := filepath.Join(dir, "lock"+string(rune('0'+n))+".yaml")
+		os.WriteFile(p, []byte("backend: {dsn: \"u:backend-secret-1@tcp(127.0.0.1:1)/\"}\nlimits: {backend_connect_timeout: 1s}\ninsecure: {allow_plaintext_clients: true, allow_plaintext_backend: true}\nkeys: {path: "+k1+"}\ntables:\n  customers: {subject: id, sensitive: {email: {}}}\n"+extra), 0o600)
+		return p
+	}
+	run := func(path, lock string, opt rotate.Options, status bool) error {
+		var out bytes.Buffer
+		code, err := runRotate(&out, path, rotate.Filter{}, opt, status, lock)
+		if code != 1 || err == nil {
+			t.Fatalf("code %d, err %v", code, err)
+		}
+		return err
+	}
+	shapes := filepath.Join(dir, "shapes.json")
+	auditPath := filepath.Join(dir, "audit.jsonl")
+	flagLock := filepath.Join(dir, "my.lock")
+	for name, c := range map[string]struct{ policy, flag, lock string }{
+		"next to the shape registry": {doc("shapes: {file: " + shapes + "}\n"), "", shapes + ".rotate.lock"},
+		"next to the audit log":      {doc("shapes: {file: " + shapes + "}\naudit: {path: " + auditPath + "}\n"), "", auditPath + ".rotate.lock"},
+		"-lock":                      {doc("shapes: {file: " + shapes + "}\n"), flagLock, flagLock},
+		"-lock, nothing else":        {doc(""), flagLock, flagLock},
+	} {
+		unlock, err := lockFile(c.lock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := run(c.policy, c.flag, rotate.Options{}, false); !strings.Contains(err.Error(), "another rotate run") {
+			t.Errorf("%s: a second writing run was not refused: %v", name, err)
+		}
+		// Runs that write nothing do not wait for the lock: they get as far as the backend.
+		for _, readOnly := range []struct {
+			opt    rotate.Options
+			status bool
+		}{{rotate.Options{}, true}, {rotate.Options{DryRun: true}, false}} {
+			if err := run(c.policy, c.flag, readOnly.opt, readOnly.status); !strings.HasPrefix(err.Error(), "backend") {
+				t.Errorf("%s: read-only run: %v", name, err)
+			}
+		}
+		unlock()
+		if err := run(c.policy, c.flag, rotate.Options{}, false); !strings.HasPrefix(err.Error(), "backend") {
+			t.Errorf("%s: with the lock free: %v", name, err)
+		}
+	}
+	// No audit log, no shape registry, no -lock: a writing run has nowhere to lock and does not start.
+	if err := run(doc(""), "", rotate.Options{}, false); !strings.Contains(err.Error(), "-lock") {
+		t.Errorf("no lock path: %v", err)
+	}
+}
+
+type stallHandler struct{ server.EmptyHandler }
+
+func (stallHandler) HandleQuery(q string) (*mysql.Result, error) {
+	if q == "STALL" {
+		time.Sleep(3 * time.Second)
+	}
+	return mysql.NewResultReserveResultset(0), nil
+}
+
+// A backend that stops answering must end the run.
+func TestRotateStatementDeadline(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	srv := server.NewServer("8.4.0", mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, nil)
+	go func() {
+		for {
+			nc, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer nc.Close()
+				ah := server.NewInMemoryAuthenticationHandler(mysql.AUTH_NATIVE_PASSWORD)
+				_ = ah.AddUser("proxy", "backend-pw")
+				c, err := srv.NewCustomizedConn(nc, ah, stallHandler{})
+				if err != nil {
+					return
+				}
+				for c.HandleCommand() == nil {
+				}
+			}()
+		}
+	}()
+	conn, err := backend.NewPool(backend.Config{Addr: ln.Addr().String(), User: "proxy", Password: "backend-pw"}).Acquire("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	db := &deadlined{conn: conn, timeout: 300 * time.Millisecond}
+	if _, err := db.Execute("SELECT 1"); err != nil {
+		t.Fatalf("a statement within its deadline: %v", err)
+	}
+	start := time.Now()
+	if _, err := db.Execute("STALL"); err == nil {
+		t.Fatal("a stalled statement returned")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("the deadline took %s", d)
+	}
+	if conn.Limit() != backend.LimitTimeout {
+		t.Fatalf("limit %d after the deadline", conn.Limit())
 	}
 }

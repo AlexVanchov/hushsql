@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Test key material for deploy/: master keys, audit key, two token key pairs, the
-# revocation list, and a test CA with certificates for the server and for the compose MySQL.
+# revocation list, and a test CA with certificates for the server, the compose MySQL and the mail sink.
 # Existing files are kept: a keyed audit log only opens with the key that wrote it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -52,16 +52,19 @@ issue() { # name, comma-separated DNS names
 }
 if [ ! -s "$d/ca.pem" ] || [ ! -s "$d/ca-key.pem" ]; then
   (umask 077; new_ca "$d/ca-key.pem" "$d/ca.pem" "hushsql test CA")
-  rm -f "$d/tls-cert.pem" "$d/mysql-cert.pem"
+  rm -f "$d/tls-cert.pem" "$d/mysql-cert.pem" "$d/mailsink-cert.pem"
 fi
 # HUSH_REISSUE_TLS=1 writes a new server certificate into the same files (for the reload test).
-names="hushsql,hushsql-enforce,hushsql-auditfull,hushsql-rotate,localhost"
+names="hushsql,hushsql-enforce,hushsql-auditfull,hushsql-rotate,hushsql-mailneg,localhost"
 # Also re-issued when a certificate from an earlier version lacks a name.
 if [ -n "${HUSH_REISSUE_TLS:-}" ] || [ ! -s "$d/tls-cert.pem" ] || [ ! -s "$d/tls-key.pem" ] ||
-  ! openssl x509 -in "$d/tls-cert.pem" -noout -checkhost hushsql-rotate 2>/dev/null | grep -q 'does match'; then
+  ! openssl x509 -in "$d/tls-cert.pem" -noout -checkhost hushsql-mailneg 2>/dev/null | grep -q 'does match'; then
   (umask 077; issue tls "$names")
 fi
 [ -s "$d/mysql-cert.pem" ] && [ -s "$d/mysql-key.pem" ] || (umask 077; issue mysql "mysql,localhost")
+# The mail sink offers STARTTLS with this certificate and takes one login (test password).
+[ -s "$d/mailsink-cert.pem" ] && [ -s "$d/mailsink-key.pem" ] || (umask 077; issue mailsink "mailsink,localhost")
+[ -s "$d/mailsink-auth" ] || (umask 077; printf 'hushsql:mailsink-test-password\n' > "$d/mailsink-auth")
 # A second CA that signed nothing: clients that trust only it must refuse the server.
 if [ ! -s "$d/wrong-ca.pem" ]; then
   tmp=$(mktemp -d)
@@ -71,6 +74,8 @@ fi
 cp "$d/ca.pem" "$d/mysql-ca.pem"
 chmod 600 "$d/ca.pem" "$d/ca-key.pem" "$d/tls-cert.pem" "$d/tls-key.pem" "$d/wrong-ca.pem"
 # The test policies hold test passwords: the server refuses them unless they are private (git keeps no modes).
-chmod 600 deploy/hushsql.yaml deploy/hushsql-enforce.yaml deploy/hushsql-auditfull.yaml deploy/rotate/*.yaml
+chmod 600 deploy/hushsql.yaml deploy/hushsql-enforce.yaml deploy/hushsql-auditfull.yaml deploy/hushsql-mailneg.yaml deploy/rotate/*.yaml
 # mysqld runs as another user inside its container and must read these three (test key only).
 chmod 644 "$d/mysql-ca.pem" "$d/mysql-cert.pem" "$d/mysql-key.pem"
+# The sink runs as root inside its container: its files stay private.
+chmod 600 "$d/mailsink-cert.pem" "$d/mailsink-key.pem" "$d/mailsink-auth"

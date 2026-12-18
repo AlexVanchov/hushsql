@@ -1,11 +1,15 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"time"
+
+	"github.com/go-mysql-org/go-mysql/mysql"
 
 	"github.com/AlexVanchov/hushsql/internal/audit"
 	"github.com/AlexVanchov/hushsql/internal/backend"
@@ -14,7 +18,7 @@ import (
 	"github.com/AlexVanchov/hushsql/internal/rotate"
 )
 
-const rotateUsage = "hushsql rotate -config <path> [-database <db>] [-table <t>] [-batch <n>] [-dry-run] [-status]"
+const rotateUsage = "hushsql rotate -config <path> [-database <db>] [-table <t>] [-batch <n>] [-lock <path>] [-dry-run] [-status]"
 
 // rotateCmd exits 0 only when no value is left under another key (or with -status).
 func rotateCmd(args []string) {
@@ -25,12 +29,13 @@ func rotateCmd(args []string) {
 	batch := fs.Int("batch", rotate.DefaultBatch, "rows read per round")
 	dryRun := fs.Bool("dry-run", false, "decrypt and count, write nothing")
 	status := fs.Bool("status", false, "only print the number of values per key id")
+	lock := fs.String("lock", "", "lock file of a writing run (default: next to the audit log, else next to the shape registry)")
 	_ = fs.Parse(args)
 	if fs.NArg() != 0 || *batch <= 0 {
 		usage()
 	}
 	code, err := runRotate(os.Stdout, *cfgPath, rotate.Filter{Database: *database, Table: *table},
-		rotate.Options{Batch: *batch, DryRun: *dryRun, Out: os.Stdout}, *status)
+		rotate.Options{Batch: *batch, DryRun: *dryRun, Out: os.Stdout}, *status, *lock)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "hushsql rotate: %v\n", err)
 		os.Exit(1)
@@ -38,7 +43,7 @@ func rotateCmd(args []string) {
 	os.Exit(code)
 }
 
-func runRotate(w io.Writer, cfgPath string, f rotate.Filter, opt rotate.Options, statusOnly bool) (int, error) {
+func runRotate(w io.Writer, cfgPath string, f rotate.Filter, opt rotate.Options, statusOnly bool, lockFlag string) (int, error) {
 	pol, bcfg, err := loadConfig(cfgPath)
 	if err != nil {
 		return 1, err
@@ -51,14 +56,34 @@ func runRotate(w io.Writer, cfgPath string, f rotate.Filter, opt rotate.Options,
 		return 1, fmt.Errorf("keys: %w", err)
 	}
 	eng := crypt.NewEngine(kp)
-	conn, err := backend.NewPool(bcfg).Acquire("")
+	if !statusOnly && !opt.DryRun {
+		// Two writing runs at once would also interleave the lines of the tool's audit chain.
+		path, err := rotateLockPath(pol, lockFlag)
+		if err != nil {
+			return 1, err
+		}
+		unlock, err := lockFile(path)
+		if err != nil {
+			return 1, err
+		}
+		defer unlock()
+	}
+	bc, err := backend.NewPool(bcfg).Acquire("")
 	if err != nil {
 		return 1, fmt.Errorf("backend: %w", err)
 	}
-	defer conn.Release()
-	// Each update must commit on its own.
-	if _, err := conn.Execute("SET autocommit=1"); err != nil {
-		return 1, fmt.Errorf("backend: session setup failed")
+	defer bc.Release()
+	timeout := time.Duration(pol.Limits.StatementTimeout)
+	conn := &deadlined{conn: bc, timeout: timeout + rotateDeadlineSlack}
+	// Each update must commit on its own; MySQL ends a long SELECT itself.
+	setup := []string{"SET autocommit=1"}
+	if timeout > 0 {
+		setup = append(setup, fmt.Sprintf("SET SESSION max_execution_time=%d", timeout.Milliseconds()))
+	}
+	for _, q := range setup {
+		if _, err := conn.Execute(q); err != nil {
+			return 1, fmt.Errorf("backend: session setup failed")
+		}
 	}
 	targets, notes, err := rotate.Discover(conn, pol, f)
 	if err != nil {
@@ -108,8 +133,7 @@ func runRotate(w io.Writer, cfgPath string, f rotate.Filter, opt rotate.Options,
 const rotateAuditSuffix = ".rotate"
 
 type rotateAudit struct {
-	log    *audit.Log
-	unlock func()
+	log *audit.Log
 }
 
 func openRotateAudit(pol *policy.Policy) (*rotateAudit, error) {
@@ -117,18 +141,25 @@ func openRotateAudit(pol *policy.Policy) (*rotateAudit, error) {
 	if err != nil {
 		return nil, err
 	}
-	path := pol.Audit.Path + rotateAuditSuffix
-	// Two runs at once would interleave their lines and break the chain.
-	unlock, err := lockFile(path + ".lock")
+	// One writer at a time: runRotate holds the run's lock.
+	l, err := audit.OpenOptions(pol.Audit.Path+rotateAuditSuffix, audit.Options{Key: key, Sync: policy.AuditSyncAlways})
 	if err != nil {
 		return nil, err
 	}
-	l, err := audit.OpenOptions(path, audit.Options{Key: key, Sync: policy.AuditSyncAlways})
-	if err != nil {
-		unlock()
-		return nil, err
+	return &rotateAudit{log: l}, nil
+}
+
+// rotateLockPath: -lock, else next to the tool's audit chain, else next to the shape registry.
+func rotateLockPath(pol *policy.Policy, flag string) (string, error) {
+	switch {
+	case flag != "":
+		return flag, nil
+	case pol.Audit.Path != "":
+		return pol.Audit.Path + rotateAuditSuffix + ".lock", nil
+	case pol.Shapes.File != "":
+		return pol.Shapes.File + ".rotate.lock", nil
 	}
-	return &rotateAudit{log: l, unlock: unlock}, nil
+	return "", errors.New("the policy has no audit.path and no shapes.file to put the lock file next to: name one with -lock <path>")
 }
 
 func (r *rotateAudit) append(tables []string, outcome string) error {
@@ -137,5 +168,22 @@ func (r *rotateAudit) append(tables []string, outcome string) error {
 
 func (r *rotateAudit) close() {
 	_ = r.log.Close()
-	r.unlock()
 }
+
+// deadlined runs every statement of the tool under the backend guard.
+type deadlined struct {
+	conn    *backend.Conn
+	timeout time.Duration
+}
+
+func (d *deadlined) Execute(sql string, args ...any) (*mysql.Result, error) {
+	var deadline time.Time
+	if d.timeout > 0 {
+		deadline = time.Now().Add(d.timeout)
+	}
+	d.conn.Arm(deadline, -1)
+	return d.conn.Execute(sql, args...)
+}
+
+// rotateDeadlineSlack lets MySQL's own max_execution_time error arrive first.
+const rotateDeadlineSlack = 5 * time.Second

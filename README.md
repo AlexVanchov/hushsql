@@ -3,18 +3,20 @@
 [![CI](https://github.com/AlexVanchov/hushsql/actions/workflows/ci.yml/badge.svg)](https://github.com/AlexVanchov/hushsql/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-**Experimental. Unaudited. Not for production use.**
+**Hardened and tested, but not independently audited. Use with real personal data only after your own security review.**
 
-Overview page: https://alexvanchov.github.io/hushsql/
+It has never run under real production load. Overview page: https://alexvanchov.github.io/hushsql/
 
 HushSQL is a MySQL-protocol proxy written in Go. It sits in front of a real
 MySQL 8 and keeps the columns you mark sensitive protected:
 
-1. Sensitive columns are stored encrypted (XChaCha20-Poly1305) with a blind
-   index, so exact-match lookups still work.
-2. Reads return a mask unless the session carries a signed subject token for
+1. **Encrypted at rest.** Sensitive columns are stored encrypted (XChaCha20-Poly1305) with a blind
+   index, so exact-match lookups still work. MySQL never sees a key.
+2. **No bulk plaintext.** Reads return a mask unless the session carries a signed subject token for
    that row's owner and the role still has plaintext budget.
-3. Actions such as `SEND_MAIL` use a value without ever returning it.
+3. **Use without seeing.** Actions such as `SEND_MAIL` use a value without ever returning it.
+
+Statements on tables you have not marked pass through, subject to the deny list below (`HSH007`).
 
 ## Quick start
 
@@ -24,31 +26,44 @@ Needs Docker with Compose and BuildKit, openssl and Go 1.26.
     make up              # or just start the stack (keys are generated in deploy/secrets/)
     make down            # stop and remove containers and volumes
 
-The server container runs as your user (`HUSH_UID`/`HUSH_GID`, set by the Makefile) with a read-only root file system, and connects to MySQL as `hushproxy`, an account with schema-level privileges only (`deploy/mysql-init/`).
+`scripts/gen-keys.sh` creates the test keys, a test CA and the certificates in `deploy/secrets/` (git-ignored). The test stack requires TLS from clients, verifies MySQL's certificate, stores only password verifiers and connects to MySQL as `hushproxy`, an account with schema-level privileges only (`deploy/mysql-init/`). The server container runs as your user (`HUSH_UID`/`HUSH_GID`, set by the Makefile) with a read-only root file system.
 
-No ports are published. The test deployment requires TLS, verifies its backend's certificate and stores only password verifiers; `scripts/gen-keys.sh` creates the test CA and certificates in `deploy/secrets/` (git-ignored). Connect from inside the compose network, verifying the server against the test CA:
+No ports are published. Connect from inside the compose network and verify the server against the test CA:
 
     docker compose -f deploy/docker-compose.yml run --rm --no-deps \
       -v "$PWD/deploy/secrets/ca.pem:/ca.pem:ro" mysql \
       mysql -h hushsql --ssl-mode=VERIFY_IDENTITY --ssl-ca=/ca.pem -uapp -papp-test-password hushtest
 
+The test users are `app`, `mailer`, `plain`, `low` and `scoped`; each password is `<user>-test-password`. Without a subject token every sensitive value comes back masked.
+
 ## Minimal policy
 
+    listen: ":3306"
+    tls: {cert: ./tls-cert.pem, key: ./tls-key.pem}        # clients must use TLS
+    backend:
+      dsn: "hushproxy:CHANGE_ME@tcp(127.0.0.1:3306)/"      # least-privilege account
+      tls: {ca: ./backend-ca.pem, mode: verify}
+    keys: {provider: file, path: ./master.key}             # hushsql keygen ./master.key
+    subject_tokens: {alg: EdDSA, public_key: ./auth.pub}   # Ed25519 key of your token issuer
+    users:
+      app:    {password_hash: "CHANGE_ME", role: app}      # output of: hushsql passwd
+      mailer: {password_hash: "CHANGE_ME", role: mailer}
+    roles:
+      app:    {plaintext_budget: 200/min}
+      mailer: {actions: [SEND_MAIL], plaintext_budget: 0}
     tables:
       customers:
         subject: id
         sensitive: {email: {normalize: email, mask: email}}
-    roles:
-      app:    {plaintext_budget: 200/min}
-      mailer: {actions: [SEND_MAIL], plaintext_budget: 0}
-    users:
-      mailer: {password_hash: "CHANGE_ME", role: mailer}   # output of: hushsql passwd
-    tls: {cert: ./tls-cert.pem, key: ./tls-key.pem}        # clients must use TLS
-    backend:
-      dsn: "hushproxy:CHANGE_ME@tcp(127.0.0.1:3306)/"
-      tls: {ca: ./backend-ca.pem, mode: verify}
+    smtp:                                                  # only for SEND_MAIL
+      host: smtp.example.test:587
+      tls: starttls                                        # certificate verified; no fallback to plain SMTP
+      from: CHANGE_ME
+      templates: {welcome: {subject: "Welcome", body: "Hello {{name}}"}}
 
-See `hushsql.example.yaml` for a complete file. Send mail with
+Replace each `CHANGE_ME`, keep the file and every key and certificate file at mode 600, and run `hushsql check -config <path>`. `hushsql.example.yaml` shows every section; `docs/OPERATIONS.md` explains every option.
+
+A session proves that a person is present with `SET @subject_token = '<JWT>'`. Mail is sent with
 `SELECT SEND_MAIL(email, 'welcome', '{"name":"Ada"}') FROM customers WHERE id = 1`
 (templates come from the policy, the address is never returned).
 
@@ -60,61 +75,74 @@ All are MySQL error 1105 with message prefix `HSHnnn:`.
 |---|---|
 | HSH001 | unsupported use of a sensitive column |
 | HSH002 | unknown query shape (enforce mode) |
-| HSH003 | plaintext budget exceeded (masks returned, audit only) |
+| HSH003 | plaintext budget exceeded (never sent to a client: masks are returned and the audit log gets the entry) |
 | HSH004 | unparseable or unclassifiable statement |
 | HSH005 | invalid subject token |
 | HSH006 | action not permitted for the role |
 | HSH007 | administrative statement or system schema not permitted |
 | HSH008 | resource limit exceeded |
 
-`HSH007` applies to every role, with or without protected tables. All proxy sessions share one backend account, so the server refuses what would let one session see or disturb another: the schemas `mysql`, `performance_schema` and `sys`, `information_schema` tables other than schema metadata, `SET GLOBAL`/`PERSIST`, `SHOW PROCESSLIST`, `KILL`, account and server administration, `INTO OUTFILE`, and every statement kind not on the allowed list (queries, DML, table/index/view/database DDL, transactions, session `SET`, `USE`, metadata `SHOW`, `EXPLAIN`). A session's database can never be one of the four system schemas.
+`HSH007` applies to every role, with or without protected tables. All proxy sessions share one backend account, so the server refuses what would let one session see or disturb another: the schemas `mysql`, `performance_schema` and `sys`, `information_schema` tables other than schema metadata, `SET GLOBAL`/`PERSIST`, session variables outside a fixed list, `SHOW PROCESSLIST`, `KILL`, account and server administration, `INTO OUTFILE`, lock and waiting functions such as `GET_LOCK` and `SLEEP`, storage engines other than InnoDB, and every statement kind not on the allowed list. While a table is protected, `DROP DATABASE` and `ALTER DATABASE` are refused too.
 
-`HSH008` names the limit that was reached (statement length, prepared statements, parameters, values compared with a sensitive column, result rows or bytes, `SEND_MAIL` variables, statement timeout). The session goes on, except after a statement timeout or a result over `max_result_bytes`, which end it. Three limits answer with MySQL's own error numbers instead: too many connections is 1040 (with the `HSH008:` text), a packet over `max_packet_bytes` is 1153 and closes the connection, and an address locked out after failed logins gets 1129.
+`HSH008` names the limit that was reached. The session goes on, except after a statement timeout or a result over `max_result_bytes`, which end it. Three limits answer with MySQL's own error numbers instead: too many connections is 1040 (with the `HSH008:` text), a packet over `max_packet_bytes` is 1153 and closes the connection, and an address locked out after failed logins gets 1129. A client that does not switch to TLS gets 3159.
 
-## Transport and logins
+## Command line
 
-- **Clients.** `tls: {cert, key, min_version, require, client_ca}`. With `require: true` (the default once a certificate is set) a client that does not switch to TLS gets error 3159 and nothing else: no password exchange takes place in plaintext. TLS 1.2 is the minimum. `client_ca` additionally demands a client certificate. `SIGHUP` re-reads the certificate and key.
-- **Backend.** `backend: {tls: {mode: disabled | required | verify, ca, server_name}}`. With `verify` the server checks MySQL's certificate and host name and refuses to start if that fails.
-- **Passwords.** The policy holds argon2id verifiers (`password_hash`), made with `hushsql passwd`, which reads the password from standard input. Clients log in with their normal driver over TLS (the server offers `caching_sha2_password` and checks the password against the verifier). Users with `password_hash` cannot log in without TLS.
-- **Failed logins.** Ten failures from one address within a minute lock that address out for a minute (`auth:`). Each failure is logged with user name and address, never the password. Unknown users and wrong passwords get the same answer and cost the same hash.
-- **Limits.** The `limits:` section has safe defaults that are on without configuration; `hushsql.example.yaml` lists them.
-- **Operations.** `log: {format: json}` for structured logs; `metrics: {listen: "127.0.0.1:9104"}` for `/metrics` (Prometheus text), `/healthz` and `/readyz`; `SIGTERM` lets running statements finish for `shutdown.grace` (default 10s). The metrics listener has no TLS or authentication of its own: keep it on loopback or a private network.
+| Command | What it does |
+|---|---|
+| `hushsql [serve] -config <path>` | Runs the proxy. Refuses to start on an unsafe policy, key file or backend account. |
+| `hushsql check -config <path>` | Runs the policy, key-file and certificate checks without connecting to MySQL. Prints `OK <path>` or exits 1. |
+| `hushsql healthcheck [-addr <host:port>]` | Passes when the listener answers with a MySQL packet (default `127.0.0.1:3306`). |
+| `hushsql keygen <path>` | Writes a new 32-byte key, hex-encoded, mode 600. Fails if the file exists. For the master key and the audit key. |
+| `hushsql passwd` | Reads a password (at least 12 characters) from standard input and prints its argon2id verifier. |
+| `hushsql audit verify [-key <path>] [-expect-seq <n> -expect-hash <hex>] [-partial] <log> [<next log> ...]` | Checks the audit chain, its head file and, if given, an external anchor. |
+| `hushsql audit head [-key <path>] <log>` | Verifies the log and prints `<seq> <hash>`, the anchor to store on another host. |
+| `hushsql rotate -config <path> [-database <db>] [-table <t>] [-batch <n>] [-lock <path>] [-dry-run] [-status]` | Re-encrypts values under the current master key. Exits 0 only when nothing is left under another key. |
+| `hushsql version` | Prints version, commit, Go version and platform. |
 
-## Start-up checks
+The server refuses to start when the backend account holds more than schema-level privileges, when clients or the backend connection could stay in plaintext, when a user has a plaintext `password:`, when a value still says `CHANGE_ME`, when the policy is writable by group or others, or when a key, certificate or CA file is accessible by group or others. The switches that relax these checks for tests are listed in `docs/OPERATIONS.md`.
 
-The server refuses to start when:
+## Running it for real
 
-- the backend account holds anything beyond `USAGE` and schema-level data/DDL privileges (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `ALTER`, `INDEX`, `REFERENCES`, `CREATE TEMPORARY TABLES`, `LOCK TABLES`, `CREATE VIEW`, `SHOW VIEW`) on non-system schemas. Roles, grant options and global privileges are refused. `backend: {allow_privileged_account: true}` turns this check off;
-- the backend cannot be reached within 60 seconds;
-- a policy value still contains `CHANGE_ME`;
-- clients may connect without TLS (no `tls` section, or `tls.require: false`), the backend connection is not encrypted, or a user has a plaintext `password:` instead of `password_hash`. Each has an explicit switch for tests under `insecure:` (`allow_plaintext_clients`, `allow_plaintext_backend`, `allow_plaintext_passwords`); a plaintext password must still have 12 characters;
-- TLS to the backend is configured and cannot be established (no TLS offered, certificate from another CA or for another name);
-- a key file (master key, token public key, audit key, TLS key, CA files) is accessible by group or others, or the TLS certificate and key do not load.
+Read [docs/OPERATIONS.md](docs/OPERATIONS.md) first: backend account, keys and what to back up, TLS, the policy file reference, subject tokens, the learn and enforce workflow, audit log handling, key rotation, monitoring and a go-live checklist. `deploy/production/` holds a compose file, a policy template with every hardened option on, the SQL for the backend account and a systemd unit. Gate 6 validates that kit statically and never starts it.
 
-`hushsql check -config <path>` runs the policy, key-file and certificate checks without connecting to MySQL; it also loads the audit key and refuses one that equals a master key. `hushsql version` prints the version and commit a binary was built from. `hushsql healthcheck` passes when the listener answers with a MySQL handshake.
+Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
 ## What leaks by design
 
-- Equal values share a blind index, so equality and frequency are visible to anyone who can read the backing database.
-- Masks reveal part of the value (email domain, last four digits).
+- Equal values share a blind index, so equality and frequency are visible to anyone who can read the backing database, and any proxy user can test whether a guessed value exists.
+- Masks reveal part of the value (email domain, last four characters). NULL stays NULL, and ciphertext length follows plaintext length.
 - Response timing and result sizes are not hidden.
+- Table and column names, including the `__bidx` columns, are visible in schema metadata.
 
 ## Known gaps
 
-All proxy sessions share one backend MySQL account. `deploy/` now uses a least-privilege account and the server refuses administrative statements and system schemas (`HSH007`), which closes the general-log attack of the first review. Sessions can still notice each other through row-lock waits, global status counters and table statistics in `information_schema` (named-lock and waiting functions such as `GET_LOCK` and `SLEEP` are rejected, and only a fixed list of session variables can be set). The deny list relies on the TiDB parser reading a statement the way MySQL does. TLS, password verifiers and resource limits exist now, with these limits of their own: results are buffered, not streamed (bounded by `max_result_bytes`); the packet limit lets up to 16 MiB into memory before a larger statement is refused; a statement stopped by the proxy's deadline is killed on the backend on a best-effort basis, so a client must treat its outcome as unknown; the failed-login counter is per address, so clients behind one NAT address share it; the metrics listener has no TLS or authentication. The full list is in `REPORT.md`.
+The full list is in [REPORT.md](REPORT.md). The ones to know first:
+
+- No independent audit, and no production use so far.
+- All proxy sessions share one backend MySQL account. The deny list and the account's grants separate them; row-lock waits, global status counters and table statistics still show other sessions' activity in aggregate.
+- Statements are classified with the TiDB parser and executed by MySQL. A statement the two read differently is the main risk class; one such case was found and closed in the second review.
+- Results are buffered in memory, not streamed (bounded by `max_result_bytes`).
+- There is no tool that encrypts existing plaintext rows. A column becomes sensitive when its table is created through the proxy (see `docs/OPERATIONS.md`, "Migrating an existing table").
+- During a master-key rotation a `UNIQUE` index on a sensitive column does not see values still under the old key.
+- JOINs or subqueries on sensitive columns, `INSERT … SELECT`, `ON DUPLICATE KEY UPDATE`, `REPLACE` and `ALTER` of sensitive columns are rejected.
+- The metrics listener has no TLS or authentication.
 
 ## How this was built
 
-The code was written in one autonomous AI agent run against `SPEC.md`, with the role definitions in `.claude/agents/`. It has had no independent human security review.
+The code was written by autonomous AI agent runs against `SPEC.md`, with the role definitions in `.claude/agents/`. It has had no independent human security review.
 
-## More
+## Documents
 
-- `SPEC.md`: design and gates
-- `DECISIONS.md`: design choices, one line each
-- `REPORT.md`: test results, known gaps and leaks by design
-- `REVIEW-NOTES.md`: findings of the final security review
-- `deploy/production/`: compose file, policy template, backend account and systemd unit for operators (validated statically by gate 6, never started by it)
+- [docs/OPERATIONS.md](docs/OPERATIONS.md): operator guide and policy file reference
+- [SECURITY.md](SECURITY.md): reporting a vulnerability, threat model
+- [REPORT.md](REPORT.md): current state, gates, known gaps and leaks by design
+- [REVIEW-NOTES.md](REVIEW-NOTES.md): findings of the two security reviews
+- [CHANGELOG.md](CHANGELOG.md): changes per version, breaking changes
+- [DECISIONS.md](DECISIONS.md): design choices, one line each
+- [SPEC.md](SPEC.md): the original build spec
+- `deploy/production/`: compose file, policy template, backend account and systemd unit for operators
 
-## License
+## Licence
 
 Apache License 2.0, see `LICENSE`.

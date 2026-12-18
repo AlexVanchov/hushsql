@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HushSQL: a MySQL proxy that keeps sensitive columns encrypted and masked</title>
-<meta name="description" content="HushSQL is an experimental MySQL-protocol proxy in Go. Sensitive columns are encrypted before they reach MySQL, reads are masked unless the row's owner is present, and actions such as SEND_MAIL use a value without returning it.">
+<meta name="description" content="HushSQL is a MySQL-protocol proxy in Go. Sensitive columns are encrypted before they reach MySQL, reads are masked unless the row's owner is present, and actions such as SEND_MAIL use a value without returning it. Hardened and tested, but not independently audited.">
 <meta property="og:title" content="HushSQL">
-<meta property="og:description" content="Experimental MySQL-protocol proxy that keeps sensitive columns encrypted and masked. Unaudited, not for production.">
+<meta property="og:description" content="MySQL-protocol proxy that keeps sensitive columns encrypted and masked. Hardened and tested, but not independently audited.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://alexvanchov.github.io/hushsql/">
 <link rel="canonical" href="https://alexvanchov.github.io/hushsql/">
@@ -89,12 +89,13 @@
   <p class="lede">HushSQL speaks the MySQL wire protocol and sits between your application and a real MySQL 8. The columns you mark sensitive are encrypted before they reach the database, and a read returns a mask unless the person the row belongs to is present in the session.</p>
   <div class="cta">
     <a class="btn primary" href="https://github.com/AlexVanchov/hushsql">View on GitHub</a>
-    <a class="btn" href="https://github.com/AlexVanchov/hushsql#quick-start">Quick start</a>
-    <a class="btn" href="https://github.com/AlexVanchov/hushsql/blob/main/REPORT.md">Test report and known gaps</a>
+    <a class="btn" href="https://github.com/AlexVanchov/hushsql/blob/main/docs/OPERATIONS.md">Operator guide</a>
+    <a class="btn" href="https://github.com/AlexVanchov/hushsql/blob/main/REPORT.md">State report and known gaps</a>
+    <a class="btn" href="https://github.com/AlexVanchov/hushsql/blob/main/SECURITY.md">Security policy</a>
   </div>
   <div class="warn" role="note">
-    <strong>Experimental. Unaudited. Not for production use.</strong>
-    This is a research prototype. It has had no independent security review. Do not put real personal data behind it.
+    <strong>Hardened and tested, but not independently audited.</strong>
+    Use with real personal data only after your own security review. HushSQL has had no independent human security review and has never run under real production load.
   </div>
 </header>
 
@@ -122,7 +123,7 @@
 <section>
   <h2>How it works</h2>
   <div class="flow" aria-label="Application connects to HushSQL, which connects to MySQL">
-    <div class="node"><b>Your app</b><span>Any MySQL driver: Go, PHP PDO, Node, Laravel</span></div>
+    <div class="node"><b>Your app</b><span>Any MySQL driver over TLS: Go, PHP PDO, Node, Laravel</span></div>
     <div class="arrow" aria-hidden="true">&rarr;</div>
     <div class="node mid"><b>HushSQL</b><span>Parses each statement, encrypts on write, masks or reveals on read</span></div>
     <div class="arrow" aria-hidden="true">&rarr;</div>
@@ -131,7 +132,7 @@
   <ul>
     <li><strong>Per-row keys.</strong> A master key is expanded with HKDF-SHA256 into a key for each table, column and subject. The ciphertext is bound to all three, so a token for one person cannot decrypt another person's row, whatever the query looks like.</li>
     <li><strong>Exact-match lookups still work.</strong> A truncated HMAC of the normalized value is stored next to the ciphertext, so <code>WHERE email = ?</code> is answered without decrypting anything.</li>
-    <li><strong>Fail closed.</strong> If the proxy cannot prove that a statement is safe for a sensitive column, it rejects the statement. Statements on other tables pass through unchanged.</li>
+    <li><strong>Fail closed.</strong> If the proxy cannot prove that a statement is safe for a sensitive column, it rejects the statement. Statements on other tables pass through, apart from administrative statements and system schemas.</li>
     <li><strong>Budgets, shapes and audit.</strong> Each role has a plaintext budget per minute. Query shapes can be learned and then enforced, which blocks injected SQL. Every statement on a protected table goes to a hash-chained audit log.</li>
     <li><strong>Standard cryptography only.</strong> Go's standard library and <code>golang.org/x/crypto</code>. No custom primitives.</li>
   </ul>
@@ -167,31 +168,48 @@ SELECT SEND_MAIL(email, 'welcome', '{"name":"Ada"}') FROM customers WHERE id = 1
 </section>
 
 <section>
+  <h2>Hardening</h2>
+  <p>The proxy refuses to start on the unsafe settings it checks for, such as plaintext clients, plaintext passwords, loose key file permissions or a privileged backend account.</p>
+  <ul>
+    <li><strong>Least-privilege backend account and a deny list.</strong> All sessions share one MySQL account. The proxy checks its grants at start and refuses anything beyond schema-level privileges. Administrative statements and system schemas are rejected for every role (<code>HSH007</code>).</li>
+    <li><strong>TLS on both sides.</strong> Clients must use TLS 1.2 or later; a plaintext client is refused before any credential is exchanged. The connection to MySQL is encrypted, and in <code>verify</code> mode its certificate and host name are checked.</li>
+    <li><strong>Password verifiers.</strong> The policy stores argon2id verifiers, never passwords. Failed logins lock a source address out for a time.</li>
+    <li><strong>Resource limits.</strong> Connections, statement size and time, prepared statements, parameters and result size have limits that are on by default (<code>HSH008</code>).</li>
+    <li><strong>Token binding and revocation.</strong> A token can be required to name its table, audience and issuer and to live at most a set time. A revocation list refuses a token or a subject within about a second.</li>
+    <li><strong>Keyed audit chain.</strong> Entries can carry an HMAC under a separate audit key. A head file shows a cut tail, and an anchor stored on another host shows a replaced log. The proxy can refuse a statement whose audit entry cannot be written.</li>
+    <li><strong>Key rotation.</strong> A key ring keeps old and new master keys working side by side while <code>hushsql rotate</code> re-encrypts the stored values.</li>
+  </ul>
+  <p>How to set these up is in the <a href="https://github.com/AlexVanchov/hushsql/blob/main/docs/OPERATIONS.md">operator guide</a>. The threat model and how to report a vulnerability are in <a href="https://github.com/AlexVanchov/hushsql/blob/main/SECURITY.md">SECURITY.md</a>.</p>
+</section>
+
+<section>
   <h2>What has been tested</h2>
-  <p>The repository ships its test gates. <code>make gate-6</code> builds everything, starts MySQL 8.4 and the proxy in Docker from an empty volume, and runs all of the following:</p>
+  <p>The repository ships its test gates. <code>make gate-6</code> builds everything, starts MySQL 8.4 and the proxy in Docker from an empty volume, and runs all of the following over TLS:</p>
   <div class="tablewrap">
   <table>
-    <thead><tr><th>Area</th><th>Checks</th><th>What they cover</th></tr></thead>
+    <thead><tr><th>Gate</th><th>Area</th><th>What it covers</th></tr></thead>
     <tbody>
-      <tr><td>Driver compatibility</td><td class="n">37</td><td>Go, PHP PDO with real prepared statements, Node <code>mysql2</code>, and a fresh Laravel app's migrations and default tests</td></tr>
-      <tr><td>Sensitive columns</td><td class="n">99</td><td>Encrypt on write, masked reads, blind-index lookups, rejected unsafe statements, and a byte search of the MySQL dump and data directory that finds no test plaintext</td></tr>
-      <tr><td>Tokens, budgets, shapes, audit</td><td class="n">46</td><td>Only the token's own row is revealed; expired and forged tokens reveal nothing; enforce mode blocks injection; an edited audit line fails verification</td></tr>
-      <tr><td>Actions</td><td class="n">21</td><td><code>SEND_MAIL</code> reaches the right recipient while the sending role's direct reads stay masked</td></tr>
-      <tr><td>Bypass probes</td><td class="n">411</td><td>Black-box attempts to get plaintext, blind indexes or tokens out through the proxy</td></tr>
-      <tr><td>Hardened deployment</td><td class="n">15</td><td>Least-privilege backend account, refused administrative statements and system schemas, start-up checks, non-root read-only container</td></tr>
+      <tr><td class="n">1</td><td>Driver compatibility</td><td>Unit tests, then Go, PHP PDO with real prepared statements, Node <code>mysql2</code>, and a fresh Laravel app's migrations and default tests</td></tr>
+      <tr><td class="n">2</td><td>Sensitive columns</td><td>Encrypt on write, masked reads, blind-index lookups, rejected unsafe statements, and a byte search of the MySQL dump and data directory that finds no test plaintext</td></tr>
+      <tr><td class="n">3</td><td>Tokens, budgets, shapes, audit</td><td>Only the token's own row is revealed; expired and forged tokens reveal nothing; enforce mode blocks injection; an edited audit line fails verification</td></tr>
+      <tr><td class="n">4</td><td>Actions and bypass probes</td><td><code>SEND_MAIL</code> reaches the right recipient over verified TLS while the sending role's direct reads stay masked, and sends nothing to a relay without STARTTLS or with a certificate from another CA; black-box attempts to get plaintext, blind indexes or tokens out through the proxy</td></tr>
+      <tr><td class="n">5</td><td>Hardened deployment</td><td>Backend account and deny list, start-up refusals, TLS, logins and lockout, resource limits, token options and revocation, audit chain with key, anchor and rotation, non-root read-only container</td></tr>
+      <tr><td class="n">6</td><td>Key rotation and deployment kit</td><td><code>hushsql rotate</code> end to end, including a duplicate, a damaged value and a concurrent write; the documented migration of a plaintext table on three rows; static checks of the files in <code>deploy/production</code></td></tr>
     </tbody>
   </table>
   </div>
-  <p class="cap">These tests were written alongside the code. Passing them is not a security audit.</p>
+  <p class="cap">Last full run (2026-12-18, Go 1.26.12, MySQL 8.4.11): all seven gates passed, twice in a row. 273 unit tests; 49 driver compatibility checks; 99 + 65 checks on sensitive columns; 46 on tokens, budgets, shapes and audit; 21 on <code>SEND_MAIL</code> and 412 bypass probes; 78 on the hardened deployment. These tests were written alongside the code. Passing them is not a security audit.</p>
 </section>
 
 <section>
   <h2>Limits you should know first</h2>
   <ul>
-    <li><strong>One shared backend account.</strong> All proxy sessions use the same MySQL account. The bundled setup gives it schema-level privileges only, the proxy refuses to start with a more privileged one, and administrative statements and system schemas are rejected (<code>HSH007</code>). Sessions can still notice each other through named locks, lock waits, global status counters and table statistics, and the deny list depends on the SQL parser reading a statement the way MySQL does.</li>
+    <li><strong>Not independently audited.</strong> No independent human party has reviewed the code, and it has never run under real production load.</li>
+    <li><strong>One shared backend account.</strong> All proxy sessions use the same MySQL account. The deny list and the account's grants keep them apart. Sessions can still notice each other through lock waits, global status counters and table statistics, and the deny list depends on the SQL parser reading a statement the way MySQL does.</li>
     <li><strong>The blind index leaks equality.</strong> Anyone who can read the backing table sees which rows share a value and how often. Any proxy role can test whether a guessed value exists.</li>
-    <li><strong>Masks show part of the value</strong>, such as the email domain or the last four digits. Timing and result sizes are not hidden.</li>
-    <li><strong>Not built yet:</strong> TLS, key rotation, token revocation, resource quotas and a keyed audit chain.</li>
+    <li><strong>Masks show part of the value</strong>, such as the email domain or the last four characters. Timing and result sizes are not hidden.</li>
+    <li><strong>No backfill.</strong> A column becomes sensitive when its table is created through the proxy. There is no tool that encrypts existing plaintext rows.</li>
+    <li><strong>Results are buffered, not streamed</strong>, up to a configured size per statement.</li>
     <li><strong>Limited SQL on protected tables.</strong> JOINs or subqueries that touch a sensitive column, <code>INSERT … SELECT</code>, <code>ON DUPLICATE KEY UPDATE</code> and <code>REPLACE</code> are rejected.</li>
   </ul>
   <p>The full list is in <a href="https://github.com/AlexVanchov/hushsql/blob/main/REPORT.md">REPORT.md</a>, and the review findings are in <a href="https://github.com/AlexVanchov/hushsql/blob/main/REVIEW-NOTES.md">REVIEW-NOTES.md</a>.</p>
@@ -204,8 +222,16 @@ SELECT SEND_MAIL(email, 'welcome', '{"name":"Ada"}') FROM customers WHERE id = 1
 cd hushsql
 make gate-6     <span class="c"># build, start the stack, run every gate</span>
 make up         <span class="c"># or only start MySQL and the proxy</span>
+
+<span class="c"># connect from inside the compose network, verifying the test CA</span>
+docker compose -f deploy/docker-compose.yml run --rm --no-deps \
+  -v "$PWD/deploy/secrets/ca.pem:/ca.pem:ro" mysql \
+  mysql -h hushsql --ssl-mode=VERIFY_IDENTITY --ssl-ca=/ca.pem \
+  -uapp -papp-test-password hushtest
+
 make down       <span class="c"># remove containers and volumes</span></pre>
-  <p>The code was written in one autonomous AI agent run against a written spec, which is in the repository as <a href="https://github.com/AlexVanchov/hushsql/blob/main/SPEC.md">SPEC.md</a> together with the <a href="https://github.com/AlexVanchov/hushsql/blob/main/DECISIONS.md">design decisions</a>.</p>
+  <p>To run it for your own data, start with the <a href="https://github.com/AlexVanchov/hushsql/blob/main/docs/OPERATIONS.md">operator guide</a> and its go-live checklist.</p>
+  <p>The code was written by autonomous AI agent runs against a written spec, which is in the repository as <a href="https://github.com/AlexVanchov/hushsql/blob/main/SPEC.md">SPEC.md</a> together with the <a href="https://github.com/AlexVanchov/hushsql/blob/main/DECISIONS.md">design decisions</a>. It has had no independent human security review.</p>
 </section>
 
 <footer>

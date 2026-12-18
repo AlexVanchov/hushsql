@@ -43,7 +43,7 @@ The black-box cases for findings 1–4 were run against the code from before thi
 - **4. Tokens not bound to a table.** Severity: medium. Status: fixed with an optional claim.
   - With two protected tables whose subject ids overlap, a token for `sub=11` revealed row 11 in both.
   - A token with a `tbl` claim now reveals only in that table (case-insensitive). A `tbl` that is empty or not a string makes the token invalid (`HSH005`).
-  - A token without `tbl` still reveals in every table (see Known gaps).
+  - A token without `tbl` still reveals in every table, unless the policy sets `subject_tokens.require_tbl` (see Known gaps).
   - Tests: `TestReviewTokenTable`, `TestReviewTableClaim`, `main:f4_token_table_binding`.
 - **5. Masks from failed decryption.** Severity: none. Status: verified safe; regression tests added.
   - A mask is computed only after decryption under the row's own table, column and subject. These all give `****`: ciphertexts copied to another row, column or table, and tampered, truncated or plaintext cells. `SEND_MAIL` on them returns `failed` and sends nothing.
@@ -153,7 +153,7 @@ The output of every probe is checked for plaintext markers and for the stored ci
   - Administrative statements and system schemas are rejected `HSH007` for every role, in both protocols. The general-log attack (`SET GLOBAL general_log = ON, log_output = 'TABLE'`, then reading `mysql.general_log`) fails at the server, and MySQL refuses it to the account as well (1227, 1142). The same holds for `SHOW PROCESSLIST`, `information_schema.processlist`, `KILL`, `mysql.*`, `performance_schema.*`, `sys.*`, `USE mysql`, `INTO OUTFILE` and `LOAD DATA`.
   - The table deny list of findings 1 and 3 still answers `HSH004`; it is now a subset of the system-schema rule.
   - Not re-run: the new black-box cases were not executed against the code from before this change. The attack was verified on that code during the review (see the previous version of this entry).
-  - Remaining: all proxy sessions are still one MySQL account. They can signal each other with named locks, notice each other's row locks by waiting, and read aggregate counters and table statistics. The deny list depends on the TiDB parser reading a statement as MySQL does. Details are in `REPORT.md`.
+  - Remaining: all proxy sessions are still one MySQL account. They can notice each other's row locks by waiting, and read aggregate counters and table statistics. Named locks were a further channel until the second review rejected the lock functions (D161). The deny list depends on the TiDB parser reading a statement as MySQL does. Details are in `REPORT.md`.
 - **Tokens without `tbl`** (low). They still reveal the matching subject in every protected table unless the policy sets `subject_tokens.require_tbl` (added later, on in `deploy/`); without it issuers must set `tbl` when subject ids overlap.
 - **String subjects under a non-strict `sql_mode`** (low, integrity only). A value with characters outside the column's character set can be stored as another string, which leaves the row undecryptable. Length and integer range are checked; the character set is not.
 - **Masks by design** (low, documented leak, D36/D48). `email` shows the domain. `last4` shows 4 of 5 characters for a 5-character value.

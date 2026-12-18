@@ -441,13 +441,10 @@ func registerLimits() {
 			_, err = c.Execute(q)
 			_, after := c.Execute("SELECT 1")
 			c.Close()
-			// Over max_packet_bytes: refused from the packet header and the connection ends. A client
-			// still writing the body may see the reset before it reads the error packet.
-			if err == nil {
-				return fmt.Errorf("%.40s...: accepted", q)
-			}
+			// Over max_packet_bytes: refused from the packet header and the connection ends. The server
+			// reads off the rest of the body before it closes, so the client gets the error, not a reset.
 			var me *mysql.MyError
-			if errors.As(err, &me) && me.Code != mysql.ER_NET_PACKET_TOO_LARGE {
+			if !errors.As(err, &me) || me.Code != mysql.ER_NET_PACKET_TOO_LARGE {
 				return fmt.Errorf("%.40s...: want error 1153, got %v", q, err)
 			}
 			if after == nil {

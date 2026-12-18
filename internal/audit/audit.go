@@ -201,6 +201,7 @@ type Log struct {
 
 	// broken: a failed append may have left bytes behind; undone before the next one.
 	broken  bool
+	failed  bool // the last append returned an error
 	dirty   bool
 	syncErr error
 	stop    chan struct{}
@@ -284,6 +285,19 @@ func OpenOptions(path string, opt Options) (*Log, error) {
 func (l *Log) Append(e Entry) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	err := l.append(e)
+	l.failed = err != nil
+	return err
+}
+
+// LastAppendFailed stays true until an append succeeds: /readyz reads it.
+func (l *Log) LastAppendFailed() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.failed
+}
+
+func (l *Log) append(e Entry) error {
 	if l.f == nil {
 		return errors.New("audit: log is closed")
 	}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/packet"
 	"github.com/go-mysql-org/go-mysql/server"
 	"github.com/go-mysql-org/go-mysql/stmt"
 	"github.com/pingcap/tidb/pkg/parser/charset"
@@ -207,11 +208,16 @@ func (s *Server) Sessions() int {
 }
 
 func (s *Server) handle(nc net.Conn, sess *session) {
+	// A packet refused from its header: its body may still be on the way.
+	tooLarge := false
 	defer func() {
 		if r := recover(); r != nil {
 			metrics.Panics.Inc()
 			// The value of a panic can quote statement data: log its type only.
 			slog.Error("session panic", "type", fmt.Sprintf("%T", r), "stack", string(debug.Stack()))
+		}
+		if tooLarge {
+			sess.nc.linger()
 		}
 		_ = nc.Close()
 		sess.release()
@@ -225,11 +231,14 @@ func (s *Server) handle(nc net.Conn, sess *session) {
 	_ = nc.SetReadDeadline(time.Now().Add(time.Duration(s.lim.HandshakeTimeout)))
 	c, err := s.mysql.NewCustomizedConn(sess.nc, &authHandler{sess: sess}, sess)
 	if err != nil {
+		var me *mysql.MyError
+		tooLarge = errors.As(err, &me) && me.Code == mysql.ER_NET_PACKET_TOO_LARGE
 		return
 	}
 	for !c.Closed() && !sess.broken {
 		_ = nc.SetReadDeadline(time.Now().Add(time.Duration(s.lim.IdleTimeout)))
 		if err := c.HandleCommand(); err != nil {
+			tooLarge = errors.Is(err, packet.ErrPacketTooLarge)
 			return
 		}
 		if !sess.leaveCommand() {

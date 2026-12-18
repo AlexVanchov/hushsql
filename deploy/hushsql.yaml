@@ -45,8 +45,13 @@ roles:
   scoped: {plaintext_budget: 2/min, budget_scope: session, plaintext_budget_role_max: 5/min}
 shapes: {mode: learn, file: /var/lib/hushsql/shapes.json}
 audit: {path: /var/lib/hushsql/audit.jsonl, key: /etc/hushsql/secrets/audit.key, sync: always, on_failure: reject}
+# STARTTLS with the relay's certificate verified against the test CA, and a login.
 smtp:
   host: mailsink:1025
+  tls: starttls
+  ca: /etc/hushsql/secrets/ca.pem
+  username: hushsql
+  password: mailsink-test-password
   from: noreply@hushsql.test
   templates:
     welcome: {subject: "Welcome", body: "Hello {{name}}"}

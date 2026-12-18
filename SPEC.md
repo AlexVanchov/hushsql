@@ -1,5 +1,7 @@
 # HushSQL — build spec for an autonomous agent run
 
+> This is the original build spec, kept as a historical record. `REPORT.md` and `docs/OPERATIONS.md` describe the current state.
+
 Binary and package name: `hushsql`. Read this file once, then work from `PROGRESS.md`.
 
 ## 1. Goal

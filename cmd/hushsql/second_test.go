@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -29,6 +30,23 @@ func TestSecondShapesModeOverride(t *testing.T) {
 		}
 		if err != nil && c.env != "" && strings.TrimSpace(c.env) != "" && strings.Contains(err.Error(), c.env) && c.env != policy.ShapesLearn {
 			t.Errorf("file %q env %q: the error quotes the value: %v", c.file, c.env, err)
+		}
+	}
+}
+
+func TestPlaintextSMTPIsNamedAtStartup(t *testing.T) {
+	doc := "backend: {dsn: \"u@tcp(h:3306)/\"}\nsmtp: {host: \"relay:25\", from: a@b.test%s}\n"
+	for tls, want := range map[string]bool{"": true, ", tls: none": true, ", tls: starttls": false, ", tls: implicit": false} {
+		pol, err := policy.Parse([]byte(fmt.Sprintf(doc, tls)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := false
+		for _, w := range insecureWarnings(pol) {
+			got = got || strings.Contains(w, "insecure.allow_plaintext_smtp")
+		}
+		if got != want {
+			t.Errorf("smtp%s: warning %v, want %v", tls, got, want)
 		}
 	}
 }

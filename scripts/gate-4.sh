@@ -11,10 +11,15 @@ AUDIT_KEY=/etc/hushsql/secrets/audit.key
 MARKERS=/tmp/hush-m4-markers.txt
 
 fail() { echo "GATE 4 FAIL ($1)"; exit 1; }
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
 
 $C --profile test build -q security-m4 >/dev/null || fail "build security-m4"
 $C up -d --no-deps --wait mailsink >/dev/null 2>&1 || fail "start mailsink"
-echo "mailsink: healthy"
+# The sink itself refuses mail before STARTTLS and without the login: the suite below can only pass over TLS.
+id=$($C ps -q mailsink)
+docker inspect -f '{{join .Args " "}}' "$id" | grep -q -- '--smtp-require-starttls .*--smtp-auth-file' || fail "mailsink does not require STARTTLS and a login"
+echo "mailsink: healthy (STARTTLS required, certificate from the test CA, login required)"
 
 rc=0
 out=$($C --profile test run --rm --no-deps -T security-m4 2>&1) || rc=$?
@@ -26,6 +31,31 @@ echo "security-m4: $(echo "$out" | grep -c '^PASS ') passed"
 
 $C exec -T hushsql hushsql audit verify -key "$AUDIT_KEY" "$AUDIT" >/dev/null || fail "audit verify"
 echo "audit verify: ok"
+
+# --- mail transport: no downgrade, no unverified relay ---
+CT="$C --profile test"
+$CT build -q hushsql-mailneg >/dev/null || fail "build hushsql-mailneg"
+$CT up -d --no-deps --wait mailsink-plain >/dev/null 2>&1 || fail "start mailsink-plain"
+$CT run --rm --no-deps -T security-m4 -markers 2>/dev/null | tr -d '\r' | awk 'NF' >"$TMP/markers.txt"
+[ -s "$TMP/markers.txt" ] || fail "marker list is empty"
+refused_relay() { # case, relay, CA file in the server container, sink that must stay empty, expected step
+  local out rc=0 id
+  HUSH_MAILNEG_RELAY=$2 HUSH_MAILNEG_CA=$3 $CT up -d --force-recreate --no-deps --wait hushsql-mailneg >/dev/null 2>&1 ||
+    { docker logs "$($CT ps -aq hushsql-mailneg)" 2>&1 | tail -5; fail "start hushsql-mailneg ($1)"; }
+  out=$($CT run --rm --no-deps -T -e HUSH_HOST=hushsql-mailneg -e "SINK_URL=$4" \
+    -e HUSH_AUDIT_PATH=/var/lib/hushsql/audit-mailneg.jsonl security-m4 -transport "$1" 2>/dev/null) || rc=$?
+  if [ "$rc" -ne 0 ] || ! echo "$out" | grep -q "^PASS transport_$1\$"; then echo "$out" | tail -5; fail "mail transport: $1"; fi
+  id=$($CT ps -aq hushsql-mailneg)
+  docker logs "$id" >"$TMP/mailneg.log" 2>&1
+  grep -q "\"msg\":\"mail not sent\",\"step\":\"$5\"" "$TMP/mailneg.log" || { tail -3 "$TMP/mailneg.log"; fail "mail transport: $1: the log names no step $5"; }
+  rc=0; grep -qFi -f "$TMP/markers.txt" "$TMP/mailneg.log" || rc=$?
+  [ "$rc" -eq 1 ] || fail "mail transport: $1: a test plaintext appears in the server log (grep rc=$rc)"
+  $CT exec -T hushsql-mailneg hushsql audit verify -key "$AUDIT_KEY" /var/lib/hushsql/audit-mailneg.jsonl >/dev/null || fail "audit verify (mail transport: $1)"
+}
+refused_relay no-starttls mailsink-plain:1025 /etc/hushsql/secrets/ca.pem http://mailsink-plain:8025 starttls-not-offered
+refused_relay wrong-ca mailsink:1025 /etc/hushsql/secrets/wrong-ca.pem http://mailsink:8025 tls
+$CT rm -sf hushsql-mailneg mailsink-plain >/dev/null 2>&1 || true
+echo "mail transport: relay without STARTTLS and relay with a certificate from another CA: SEND_MAIL failed, nothing reached either sink, audit outcome failed, log clean"
 
 list=$($C --profile test run --rm --no-deps -T security-m4 -markers 2>/dev/null | tr -d '\r' | awk 'NF') || fail "marker list"
 [ -n "$list" ] || fail "marker list is empty"

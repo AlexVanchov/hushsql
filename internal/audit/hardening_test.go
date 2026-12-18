@@ -914,3 +914,31 @@ func between(s, a, b string) string {
 	}
 	return s[:j]
 }
+
+// Readiness follows the last append: failed until one succeeds again.
+func TestLastAppendFailed(t *testing.T) {
+	l, err := OpenOptions(filepath.Join(t.TempDir(), "a.jsonl"), Options{Sync: SyncAlways})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	lf := &flaky{file: l.f}
+	l.f = lf
+	if l.LastAppendFailed() {
+		t.Fatal("a new log reports a failed append")
+	}
+	if err := l.Append(entry(0)); err != nil || l.LastAppendFailed() {
+		t.Fatalf("after a good append: %v", err)
+	}
+	lf.failWrite = true
+	if err := l.Append(entry(1)); err == nil || !l.LastAppendFailed() {
+		t.Fatalf("after a failed append: %v", err)
+	}
+	lf.failWrite = false
+	if !l.LastAppendFailed() {
+		t.Fatal("cleared without a successful append")
+	}
+	if err := l.Append(entry(1)); err != nil || l.LastAppendFailed() {
+		t.Fatalf("after the next good append: %v", err)
+	}
+}

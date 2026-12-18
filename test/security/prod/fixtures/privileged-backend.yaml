@@ -1,7 +1,7 @@
 # Test fixture for scripts/gate-5.sh: the server must refuse to start with this policy.
 listen: ":3306"
 backend: {dsn: "root:hush-test-root@tcp(mysql:3306)/"}
-insecure: {allow_plaintext_clients: true, allow_plaintext_backend: true, allow_plaintext_passwords: true}
+insecure: {allow_plaintext_clients: true, allow_plaintext_backend: true, allow_plaintext_passwords: true, allow_plaintext_smtp: true}
 keys: {provider: file, path: /etc/hushsql/secrets/master.key}
 subject_tokens: {alg: EdDSA, public_key: /etc/hushsql/secrets/auth.pub}
 users:

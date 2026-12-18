@@ -120,6 +120,9 @@ func (p *Policy) Validate() error {
 	if p.Backend.TLS.CA != "" {
 		files = append(files, keyFile{"backend.tls.ca", p.Backend.TLS.CA})
 	}
+	if p.SMTP.CA != "" {
+		files = append(files, keyFile{"smtp.ca", p.SMTP.CA})
+	}
 	for _, f := range files {
 		if err := privateFile(f.path); err != nil {
 			return fmt.Errorf("policy: %s: %w", f.what, err)
@@ -175,12 +178,18 @@ func inlineSecrets(data []byte) bool {
 			Password     string `yaml:"password"`
 			PasswordHash string `yaml:"password_hash"`
 		} `yaml:"users"`
+		SMTP struct {
+			Password string `yaml:"password"`
+		} `yaml:"smtp"`
 	}
 	// Parse already accepted the file; a failure here cannot clear it.
 	if err := yaml.Unmarshal(data, &raw); err != nil {
 		return true
 	}
 	literal := func(s string) bool { return s != "" && !strings.Contains(s, "${") }
+	if literal(raw.SMTP.Password) {
+		return true
+	}
 	for _, u := range raw.Users {
 		if literal(u.Password) || literal(u.PasswordHash) {
 			return true

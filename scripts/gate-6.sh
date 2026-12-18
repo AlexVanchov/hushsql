@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Gate 6: master-key rotation end to end against MySQL, and static checks of deploy/production.
+# Gate 6: master-key rotation end to end against MySQL, the documented migration of a plaintext table,
+# and static checks of deploy/production.
 # Assumes gate 5 ran (stack up). Works in its own schema (hushrotate), with its own server instance,
 # policy files (deploy/rotate/), shape registry and audit log, so gates 0-5 are not disturbed.
 set -euo pipefail
@@ -165,6 +166,16 @@ echo "step 6: byte search of rotate output, server logs, audit logs and shape re
 $CT exec -T hushsql-rotate hushsql audit verify -key "$AUDIT_KEY" "$AUDIT" >/dev/null || fail "audit verify $AUDIT"
 echo "audit verify: $AUDIT ok across the restarts"
 $CT rm -sf hushsql-rotate >/dev/null 2>&1 || true
+
+# --- docs/OPERATIONS.md, "Migrating an existing table": the documented copy, through the main instance ---
+out=$($CT run --rm --no-deps -T -e HUSH_HOST=hushsql security-rotate migrate 2>/dev/null) || { echo "$out" | tail -3; fail "migration of a plaintext table"; }
+echo "$out" | grep -q '^PASS migrate$' || { echo "$out" | tail -3; fail "migration of a plaintext table"; }
+[ "$(mysql_root -e "SELECT COUNT(*) FROM $DB.customers")" = "3" ] || fail "migration: the new table does not hold 3 rows"
+[ "$(mysql_root -e "SELECT COUNT(*) FROM $DB.customers WHERE email LIKE '%migrate.test%' OR phone LIKE '%660-01%'")" = "0" ] || fail "migration: plaintext at rest in the new table"
+[ "$(mysql_root -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='$DB' AND TABLE_NAME='customers_plain'")" = "0" ] || fail "migration: the plaintext table is still there"
+mysql_root -e "DROP TABLE $DB.customers"
+$C exec -T hushsql hushsql audit verify -key "$AUDIT_KEY" /var/lib/hushsql/audit.jsonl >/dev/null || fail "audit verify after the migration"
+echo "migration: plaintext table of 3 rows renamed on MySQL, new table created and filled through the proxy; ciphertext at rest, lookups find the rows, masked without a token, revealed with one"
 
 # --- version stamp ---
 ver=$($C run --rm --no-deps -T hushsql version 2>/dev/null) || fail "hushsql version"

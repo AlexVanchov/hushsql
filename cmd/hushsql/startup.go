@@ -9,6 +9,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/AlexVanchov/hushsql/internal/actions"
 	"github.com/AlexVanchov/hushsql/internal/backend"
 	"github.com/AlexVanchov/hushsql/internal/policy"
 	"github.com/AlexVanchov/hushsql/internal/wire"
@@ -68,6 +69,12 @@ func checkCmd(args []string) {
 	if err == nil && (pol.SubjectTokens.PublicKey != "" || len(pol.SubjectTokens.PublicKeys) > 0) {
 		if _, verr := newVerifier(pol.SubjectTokens); verr != nil {
 			err = fmt.Errorf("subject_tokens: %w", verr)
+		}
+	}
+	if err == nil && pol.SMTP.Host != "" {
+		// Loads the relay's CA file exactly as serve does; nothing is sent.
+		if _, merr := actions.NewMailer(pol.SMTP); merr != nil {
+			err = fmt.Errorf("smtp: %w", merr)
 		}
 	}
 	if err == nil {

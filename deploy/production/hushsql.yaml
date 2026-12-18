@@ -65,6 +65,19 @@ audit:
   sync: always
   on_failure: reject
 
+# SEND_MAIL (optional): uncomment this section, the smtp lines in docker-compose.yml and .env, and give a
+# role "actions: [SEND_MAIL]". Mail leaves over TLS only: the relay's certificate must verify, and a relay
+# that does not offer STARTTLS gets nothing. The image holds no system CA bundle, so name the relay's CA.
+# smtp:
+#   host: "${HUSHSQL_SMTP_ADDR}"
+#   tls: starttls                    # or implicit: TLS from the first byte, usually port 465
+#   ca: /run/secrets/smtp-ca.pem
+#   username: "${HUSHSQL_SMTP_USER}"
+#   password: "${HUSHSQL_SMTP_PASSWORD}"
+#   from: noreply@example.org
+#   templates:
+#     welcome: {subject: "Welcome", body: "Hello {{name}}"}
+
 log: {format: json, level: info}
 # Inside the container; docker-compose.yml publishes it on the host's loopback only.
 metrics: {listen: ":9104"}

@@ -563,7 +563,7 @@ func final(c, op *client.Conn) error {
 
 func main() {
 	if len(os.Args) != 2 {
-		fmt.Println("usage: security-rotate seed|ring|damage|churn|partial|removed|fix|final|edge|-markers")
+		fmt.Println("usage: security-rotate seed|ring|damage|churn|partial|removed|fix|final|edge|migrate|-markers")
 		os.Exit(2)
 	}
 	phase := os.Args[1]
@@ -605,6 +605,8 @@ func main() {
 			return final(c, op)
 		case "edge":
 			return edge(op)
+		case "migrate":
+			return migrate(c, op)
 		}
 		return fmt.Errorf("unknown phase %q", phase)
 	}()

@@ -34,6 +34,10 @@ shapes: {mode: learn, file: /var/lib/hushsql/shapes.json}
 audit: {path: /var/lib/hushsql/audit.jsonl}
 smtp:
   host: mailsink:1025
+  tls: starttls
+  ca: /etc/hushsql/secrets/ca.pem
+  username: hushsql
+  password: mailsink-test-password
   from: noreply@hushsql.test
   templates:
     welcome: {subject: "Welcome", body: "Hello {{name}}"}

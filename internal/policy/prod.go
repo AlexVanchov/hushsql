@@ -39,11 +39,21 @@ type BackendTLS struct {
 	Mode       string `yaml:"mode"`
 }
 
+const (
+	SMTPTLSNone     = "none"
+	SMTPTLSStartTLS = "starttls"
+	SMTPTLSImplicit = "implicit"
+)
+
+// Encrypted reports whether mail leaves over TLS.
+func (s SMTP) Encrypted() bool { return s.TLS == SMTPTLSStartTLS || s.TLS == SMTPTLSImplicit }
+
 // Insecure holds the explicit escape hatches LoadStrict asks for.
 type Insecure struct {
 	AllowPlaintextClients   bool `yaml:"allow_plaintext_clients"`
 	AllowPlaintextBackend   bool `yaml:"allow_plaintext_backend"`
 	AllowPlaintextPasswords bool `yaml:"allow_plaintext_passwords"`
+	AllowPlaintextSMTP      bool `yaml:"allow_plaintext_smtp"`
 }
 
 // Auth is the failed-login limiter: after MaxFailures failures from one
@@ -193,6 +203,25 @@ func (p *Policy) prod() error {
 		return errors.New("policy: backend.tls.mode is not disabled, required or verify")
 	}
 
+	m := &p.SMTP
+	switch m.TLS {
+	case "":
+		m.TLS = SMTPTLSNone
+	case SMTPTLSNone, SMTPTLSStartTLS, SMTPTLSImplicit:
+	default:
+		return errors.New("policy: smtp.tls is not starttls, implicit or none")
+	}
+	if (m.Username == "") != (m.Password == "") {
+		return errors.New("policy: smtp needs both username and password")
+	}
+	if !m.Encrypted() && (m.CA != "" || m.ServerName != "" || m.Username != "") {
+		// A login without TLS would send the password in clear.
+		return errors.New("policy: smtp.ca, server_name, username and password need smtp.tls starttls or implicit")
+	}
+	if m.Timeout == 0 {
+		m.Timeout = Duration(10 * time.Second)
+	}
+
 	a := &p.Auth
 	if a.MaxFailures == 0 {
 		a.MaxFailures = 10
@@ -274,6 +303,9 @@ func (p *Policy) strictProd(users []string) error {
 	}
 	if p.Backend.TLS.Mode == BackendTLSDisabled && !p.Insecure.AllowPlaintextBackend {
 		return errors.New("policy: the backend connection is not encrypted; set backend.tls, or insecure.allow_plaintext_backend")
+	}
+	if p.SMTP.Host != "" && !p.SMTP.Encrypted() && !p.Insecure.AllowPlaintextSMTP {
+		return errors.New("policy: mail to the relay is not encrypted; set smtp.tls to starttls or implicit, or insecure.allow_plaintext_smtp")
 	}
 	return nil
 }

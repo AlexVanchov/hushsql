@@ -643,6 +643,38 @@ func TestStatementLimits(t *testing.T) {
 	}
 }
 
+// A client still sending its oversized packet reads error 1153, not a reset.
+func TestOversizedPacketAnswerSurvivesLateBody(t *testing.T) {
+	p := startProd(t, "", "limits: {max_packet_bytes: 100000}\n")
+	nc := p.must(t).Conn.Conn
+	_ = nc.SetDeadline(time.Now().Add(10 * time.Second))
+	n := 200000
+	body := make([]byte, n)
+	body[0] = mysql.COM_QUERY
+	if _, err := nc.Write(append([]byte{byte(n), byte(n >> 8), byte(n >> 16), 0}, body[:1000]...)); err != nil {
+		t.Fatal(err)
+	}
+	// The server has refused the header by now; the rest arrives after its answer.
+	time.Sleep(200 * time.Millisecond)
+	if _, err := nc.Write(body[1000:]); err != nil {
+		t.Fatalf("writing the rest of the packet: %v", err)
+	}
+	var head [4]byte
+	if _, err := io.ReadFull(nc, head[:]); err != nil {
+		t.Fatalf("no answer to an oversized packet: %v", err)
+	}
+	reply := make([]byte, int(head[0])|int(head[1])<<8|int(head[2])<<16)
+	if _, err := io.ReadFull(nc, reply); err != nil {
+		t.Fatal(err)
+	}
+	if len(reply) < 3 || reply[0] != mysql.ERR_HEADER || int(reply[1])|int(reply[2])<<8 != mysql.ER_NET_PACKET_TOO_LARGE {
+		t.Fatalf("answer is not error 1153: % x", reply[:min(len(reply), 8)])
+	}
+	if _, err := nc.Read(head[:]); err == nil {
+		t.Fatal("session survived an oversized packet")
+	}
+}
+
 func TestStatementTimeout(t *testing.T) {
 	old := deadlineSlackForTest(200 * time.Millisecond)
 	defer deadlineSlackForTest(old)

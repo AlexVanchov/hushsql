@@ -248,6 +248,9 @@ func TestExamplePolicyPassesOnceFilledIn(t *testing.T) {
 	if p.Limits != DefaultLimits() {
 		t.Fatalf("example changes the default limits: %+v", p.Limits)
 	}
+	if p.SMTP.TLS != SMTPTLSStartTLS || time.Duration(p.SMTP.Timeout) != 10*time.Second {
+		t.Fatalf("example mail transport: %+v", p.SMTP)
+	}
 	if p.Metrics.Listen != "127.0.0.1:9104" || p.Log.Format != LogJSON {
 		t.Fatalf("example operability: %+v %+v", p.Metrics, p.Log)
 	}

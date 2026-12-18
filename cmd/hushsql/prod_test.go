@@ -113,10 +113,8 @@ func TestBackendTransport(t *testing.T) {
 }
 
 func TestReadiness(t *testing.T) {
-	dir := t.TempDir()
-	auditPath := filepath.Join(dir, "audit.jsonl")
-	os.WriteFile(auditPath, nil, 0o600)
-	down := &readiness{cfg: backend.Config{Addr: "127.0.0.1:1", User: "u", ConnectTimeout: time.Second}, audit: auditPath}
+	bcfg := backend.Config{Addr: "127.0.0.1:1", User: "u", ConnectTimeout: time.Second}
+	down := &readiness{probe: func() error { return backend.Probe(bcfg, 0) }}
 	if err := down.check(); err == nil || err.Error() != "backend" {
 		t.Fatalf("backend down: %v", err)
 	}
@@ -125,6 +123,23 @@ func TestReadiness(t *testing.T) {
 	_ = down.check()
 	if down.at != first {
 		t.Fatal("second check within the interval ran again")
+	}
+
+	// Backend up: the audit log decides, by its last append and without writing.
+	failed := false
+	up := &readiness{probe: func() error { return nil }, auditFailed: func() bool { return failed }}
+	if err := up.check(); err != nil {
+		t.Fatalf("ready: %v", err)
+	}
+	failed = true
+	up.at = time.Time{}
+	if err := up.check(); err == nil || err.Error() != "audit" {
+		t.Fatalf("after a failed audit append: %v", err)
+	}
+	failed = false
+	up.at = time.Time{}
+	if err := up.check(); err != nil {
+		t.Fatalf("after the next good append: %v", err)
 	}
 
 	stop, err := serveMetrics("127.0.0.1:0", down.check)

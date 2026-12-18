@@ -116,11 +116,10 @@ func isTerminal(f *os.File) bool {
 	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
-// readiness answers /readyz: backend reachable and audit log writable.
-// The result is kept for a moment so that scrapes do not become logins.
+// readiness answers /readyz without writing; cached so that scrapes do not become logins.
 type readiness struct {
-	cfg   backend.Config
-	audit string
+	probe       func() error
+	auditFailed func() bool // nil: no audit log
 
 	mu   sync.Mutex
 	at   time.Time
@@ -135,17 +134,12 @@ func (r *readiness) check() error {
 	}
 	r.at = time.Now()
 	r.last = nil
-	if err := backend.Probe(r.cfg, 0); err != nil {
+	if err := r.probe(); err != nil {
 		slog.Warn("readiness: backend check failed", "error", err.Error())
 		r.last = errors.New("backend")
-	} else if r.audit != "" {
-		f, err := os.OpenFile(r.audit, os.O_WRONLY|os.O_APPEND, 0)
-		if err != nil {
-			slog.Warn("readiness: audit log not writable", "error", err.Error())
-			r.last = errors.New("audit")
-		} else {
-			_ = f.Close()
-		}
+	} else if r.auditFailed != nil && r.auditFailed() {
+		slog.Warn("readiness: the last audit append failed")
+		r.last = errors.New("audit")
 	}
 	return r.last
 }

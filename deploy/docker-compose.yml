@@ -47,6 +47,27 @@ services:
 
   mailsink:
     image: axllent/mailpit:v1.21.8
+    # STARTTLS with a certificate from the test CA, required before mail, and a login.
+    command:
+      - --smtp-tls-cert=/etc/mailsink/cert.pem
+      - --smtp-tls-key=/etc/mailsink/key.pem
+      - --smtp-require-starttls
+      - --smtp-auth-file=/etc/mailsink/auth
+    volumes:
+      - ./secrets/mailsink-cert.pem:/etc/mailsink/cert.pem:ro
+      - ./secrets/mailsink-key.pem:/etc/mailsink/key.pem:ro
+      - ./secrets/mailsink-auth:/etc/mailsink/auth:ro
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 2s
+
+  # Gate 4: a relay without STARTTLS; a server told to use starttls must send it nothing.
+  mailsink-plain:
+    profiles: ["test"]
+    image: axllent/mailpit:v1.21.8
     healthcheck:
       test: ["CMD", "/mailpit", "readyz"]
       interval: 3s
@@ -93,6 +114,30 @@ services:
       - ./secrets/tls-cert.pem:/etc/hushsql/secrets/tls-cert.pem:ro
       - ./secrets/tls-key.pem:/etc/hushsql/secrets/tls-key.pem:ro
       - ./secrets/ca.pem:/etc/hushsql/secrets/ca.pem:ro
+      - hushsql-data:/var/lib/hushsql
+
+  # Gate 4: an instance whose mail relay must be refused; the two variables pick the case.
+  hushsql-mailneg:
+    <<: *hushsql-hardening
+    profiles: ["test"]
+    build: *hushsql-build
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      HUSH_MAILNEG_RELAY: ${HUSH_MAILNEG_RELAY:-mailsink-plain:1025}
+      HUSH_MAILNEG_CA: ${HUSH_MAILNEG_CA:-/etc/hushsql/secrets/ca.pem}
+    volumes:
+      - ./hushsql-mailneg.yaml:/etc/hushsql/hushsql.yaml:ro
+      - ./secrets/master.key:/etc/hushsql/secrets/master.key:ro
+      - ./secrets/auth.pub:/etc/hushsql/secrets/auth.pub:ro
+      - ./secrets/auth-2.pub:/etc/hushsql/secrets/auth-2.pub:ro
+      - ./secrets/audit.key:/etc/hushsql/secrets/audit.key:ro
+      - ./secrets/revocation:/etc/hushsql/revocation:ro
+      - ./secrets/tls-cert.pem:/etc/hushsql/secrets/tls-cert.pem:ro
+      - ./secrets/tls-key.pem:/etc/hushsql/secrets/tls-key.pem:ro
+      - ./secrets/ca.pem:/etc/hushsql/secrets/ca.pem:ro
+      - ./secrets/wrong-ca.pem:/etc/hushsql/secrets/wrong-ca.pem:ro
       - hushsql-data:/var/lib/hushsql
 
   # Gate 5: an instance whose audit log cannot grow past a few entries.

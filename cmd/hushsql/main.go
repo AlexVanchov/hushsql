@@ -125,7 +125,11 @@ func serve(args []string) error {
 	for _, w := range insecureWarnings(pol) {
 		slog.Warn(w)
 	}
-	stopMetrics, err := serveMetrics(pol.Metrics.Listen, (&readiness{cfg: bcfg, audit: pol.Audit.Path}).check)
+	ready := &readiness{probe: func() error { return backend.Probe(bcfg, 0) }}
+	if opt.Audit != nil {
+		ready.auditFailed = opt.Audit.LastAppendFailed
+	}
+	stopMetrics, err := serveMetrics(pol.Metrics.Listen, ready.check)
 	if err != nil {
 		return err
 	}
@@ -179,6 +183,9 @@ func insecureWarnings(pol *policy.Policy) []string {
 	}
 	if pol.Backend.TLS.Mode == policy.BackendTLSRequired {
 		w = append(w, "backend.tls.mode required: the backend certificate is not verified")
+	}
+	if pol.SMTP.Host != "" && !pol.SMTP.Encrypted() {
+		w = append(w, "insecure.allow_plaintext_smtp: recipient addresses reach the mail relay unencrypted")
 	}
 	for _, u := range pol.Users {
 		if u.Password != "" {

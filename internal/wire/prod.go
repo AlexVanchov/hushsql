@@ -11,9 +11,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/AlexVanchov/hushsql/internal/fsafe"
 	"log/slog"
 	"net"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,10 +37,17 @@ const (
 	maxPasswordBytes = 1024
 	// authParallel bounds concurrent password hashing (19 MiB each).
 	authParallel = 4
+	// preAuthPacketBytes is the packet limit until a client has logged in.
+	preAuthPacketBytes = 64 << 10
+
+	blockedText = "hushsql: too many failed logins from this address, try again later"
 )
 
 // deadlineSlack lets MySQL's own max_execution_time error arrive first.
 var deadlineSlack = 5 * time.Second
+
+// authSlotWait is how long a login waits for a free hashing slot.
+var authSlotWait = 5 * time.Second
 
 var errInsecureTransport = mysql.NewError(erSecureTransportRequired,
 	"Connections using insecure transport are prohibited: this server requires TLS")
@@ -53,6 +60,8 @@ func limitErr(what string) error {
 var limitText = map[string]string{
 	"connections":         "too many connections",
 	"user_connections":    "too many connections for this user",
+	"unauthenticated":     "too many connections from this address that have not logged in",
+	"logins":              "too many logins in progress",
 	"query_bytes":         "statement too long",
 	"prepared_statements": "too many prepared statements in this session",
 	"parameters":          "too many parameters",
@@ -71,7 +80,17 @@ type certStore struct {
 }
 
 func (c *certStore) Reload() error {
-	pair, err := tls.LoadX509KeyPair(c.cert, c.key)
+	// Read here, not by the library: the permission check and the read
+	// use one handle, also on a reload.
+	certPEM, err := fsafe.ReadPrivate(c.cert)
+	if err != nil {
+		return fmt.Errorf("tls: cert: %w", err)
+	}
+	keyPEM, err := fsafe.ReadPrivate(c.key)
+	if err != nil {
+		return fmt.Errorf("tls: key: %w", err)
+	}
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		// The library's error can name PEM details but never key bytes.
 		return fmt.Errorf("tls: certificate or key not usable: %w", err)
@@ -108,7 +127,7 @@ func serverTLS(t policy.TLS) (*certStore, *tls.Config, error) {
 		},
 	}
 	if t.ClientCA != "" {
-		pem, err := os.ReadFile(t.ClientCA)
+		pem, err := fsafe.ReadPrivate(t.ClientCA)
 		if err != nil {
 			return nil, nil, fmt.Errorf("tls: client_ca: %w", err)
 		}
@@ -177,6 +196,7 @@ func newAuthState(pol *policy.Policy) (*authState, error) {
 		return nil, err
 	}
 	a.nativeDecoy = hex.EncodeToString(decoy)
+	custom := false
 	for name, u := range pol.Users {
 		if u.PasswordHash == "" {
 			continue
@@ -186,13 +206,26 @@ func newAuthState(pol *policy.Policy) (*authState, error) {
 			return nil, fmt.Errorf("user %q: password_hash: %w", name, err)
 		}
 		a.verifiers[name] = v
+		// LoadStrict makes all verifiers agree; otherwise the costliest.
+		m, t, _ := v.Params()
+		if dm, dt, _ := a.decoy.Params(); !custom || uint64(m)*uint64(t) > uint64(dm)*uint64(dt) {
+			a.decoy, custom = authn.DecoyLike(v), true
+		}
 	}
 	return a, nil
 }
 
+// errBusy: every hashing slot stayed taken; nothing was learned about the password.
+var errBusy = errors.New("wire: no free hashing slot")
+
 // verify checks a cleartext password received over TLS. An unknown user
 // costs the same hash as a wrong password.
 func (s *Server) verify(user string, password []byte) bool {
+	ok, _ := s.verifySlot(user, password)
+	return ok
+}
+
+func (s *Server) verifySlot(user string, password []byte) (bool, error) {
 	a := s.auth
 	u := s.pol.Users[user]
 	m := hmac.New(sha256.New, a.cacheKey)
@@ -204,14 +237,14 @@ func (s *Server) verify(user string, password []byte) bool {
 		// A password that already passed the slow hash is recognised by
 		// its keyed tag, so reconnecting clients do not pay for it again.
 		if v, ok := a.cache.Load(user); ok && subtle.ConstantTimeCompare(v.([]byte), tag) == 1 {
-			return true
+			return true, nil
 		}
 	}
 	select {
 	case a.sem <- struct{}{}:
 		defer func() { <-a.sem }()
-	case <-time.After(5 * time.Second):
-		return false
+	case <-time.After(authSlotWait):
+		return false, errBusy
 	}
 	ok := false
 	switch {
@@ -231,7 +264,21 @@ func (s *Server) verify(user string, password []byte) bool {
 	if ok {
 		a.cache.Store(user, tag)
 	}
-	return ok
+	return ok, nil
+}
+
+// loggedIn ends a connection's time as an unauthenticated one; it also runs
+// when the connection closes without a login.
+func (s *Server) loggedIn(sess *session) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sess.authed {
+		return
+	}
+	sess.authed = true
+	if s.preAuth[sess.src]--; s.preAuth[sess.src] <= 0 {
+		delete(s.preAuth, sess.src)
+	}
 }
 
 // authFailed counts and logs a refused login: user name and source only.
@@ -268,6 +315,12 @@ func (p *authProvider) Validate(name string) bool {
 
 func (p *authProvider) Authenticate(c *server.Conn, plugin string, data []byte) error {
 	s := p.srv
+	// Also here: the connection may be older than the lockout, and
+	// COM_CHANGE_USER never passes the check at accept.
+	if s.auth.limiter.Blocked(authn.SourceKey(c.RemoteAddr())) {
+		metrics.ConnectionsRejected.Inc("lockout")
+		return mysql.NewError(mysql.ER_HOST_IS_BLOCKED, blockedText)
+	}
 	switch plugin {
 	case mysql.AUTH_NATIVE_PASSWORD:
 		// Only reachable in plaintext, for accounts with a policy password.
@@ -300,7 +353,15 @@ func (p *authProvider) Authenticate(c *server.Conn, plugin string, data []byte) 
 			}
 			password = pkt
 		}
-		if len(password) > maxPasswordBytes || !s.verify(c.GetUser(), password) {
+		ok := false
+		if len(password) <= maxPasswordBytes {
+			var err error
+			if ok, err = s.verifySlot(c.GetUser(), password); err != nil {
+				// Not a wrong password: the address is not charged for it.
+				return conCountErr("logins")
+			}
+		}
+		if !ok {
 			s.authFailed(c.GetUser(), c.RemoteAddr())
 			if len(password) == 0 {
 				return server.ErrAccessDeniedNoPassword
@@ -528,8 +589,15 @@ func outcome(err error) string {
 		return "ok"
 	}
 	var me *mysql.MyError
-	if errors.As(err, &me) && len(me.Message) > 7 && me.Message[:3] == "HSH" && me.Message[6] == ':' {
+	if errors.As(err, &me) && (me.Code == mysql.ER_UNKNOWN_ERROR || me.Code == mysql.ER_CON_COUNT_ERROR) &&
+		len(me.Message) > 7 && me.Message[6] == ':' && outcomeCodes[me.Message[:6]] {
 		return me.Message[:6]
 	}
 	return "error"
+}
+
+// outcomeCodes are the rejection codes a statement can end with. A backend
+// message is client-influenced text and must not become a label.
+var outcomeCodes = map[string]bool{
+	"HSH001": true, "HSH002": true, "HSH004": true, "HSH005": true, "HSH006": true, "HSH007": true, "HSH008": true,
 }

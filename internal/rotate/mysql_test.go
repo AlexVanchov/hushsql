@@ -204,10 +204,11 @@ func TestDiscover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(targets) != 2 {
+	// old.customers has no index column: it is counted, not rotated.
+	if len(targets) != 3 || len(targets[1].Columns) != 0 || len(targets[1].Unrotated) != 1 {
 		t.Fatalf("targets %+v", targets)
 	}
-	b, s := targets[0], targets[1]
+	b, s := targets[0], targets[2]
 	if b.String() != "bank.Accounts" || b.Policy != "accounts" || b.Subject != "ref" || b.SubjectInt ||
 		len(b.Columns) != 1 || b.Columns[0] != (Column{Name: "IBAN", Policy: "iban", Normalize: "none"}) {
 		t.Errorf("bank target %+v", b)

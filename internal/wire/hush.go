@@ -167,6 +167,15 @@ func (e *hushEngine) classify(sql string) (*sqlx.Plan, error) {
 	if r := e.limited(plan); r != nil {
 		return plan, e.reject(plan, r)
 	}
+	if plan.Indexes != nil {
+		hit, err := e.blindIndexes(plan.Indexes)
+		if err != nil {
+			return nil, err
+		}
+		if hit {
+			return plan, e.reject(plan, errIndex)
+		}
+	}
 	return plan, nil
 }
 
@@ -539,8 +548,52 @@ func (e *hushEngine) Query(sql string) (*mysql.Result, error) {
 	return r, toClientErr(err)
 }
 
+// FieldList refuses protected tables: the command is not a statement, so
+// it would describe them without a shape or an audit entry of its own.
 func (e *hushEngine) FieldList(table, wildcard string) ([]*mysql.Field, error) {
+	if t := e.sh.pol.Table(table); t != nil {
+		plan := &sqlx.Plan{Tables: []string{strings.ToLower(t.Name)}}
+		return nil, e.reject(plan, &sqlx.Reject{Code: sqlx.CodeUnsupported, Msg: "COM_FIELD_LIST is not supported on a protected table"})
+	}
 	return e.be.FieldList(table, wildcard)
+}
+
+var errIndex = &sqlx.Reject{Code: sqlx.CodeUnsupported, Msg: "this index of a protected table cannot be changed"}
+
+// blindIndexes reports whether one of the named indexes covers a
+// blind-index column: dropping it loses the UNIQUE the client declared.
+func (e *hushEngine) blindIndexes(ic *sqlx.IndexCheck) (bool, error) {
+	q := "SELECT INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_NAME = ? AND TABLE_SCHEMA = "
+	args := []any{ic.Table}
+	if ic.Schema == "" {
+		q += "DATABASE()"
+	} else {
+		q += "?"
+		args = append(args, ic.Schema)
+	}
+	r, err := e.be.Execute(q, args...)
+	if err != nil {
+		return false, scrubErr(err)
+	}
+	if r.Resultset == nil {
+		return false, mysql.NewError(mysql.ER_UNKNOWN_ERROR, "hushsql: schema lookup failed")
+	}
+	for i := range r.Values {
+		index, err1 := r.GetString(i, 0)
+		column, err2 := r.GetString(i, 1)
+		if err1 != nil || err2 != nil {
+			return false, mysql.NewError(mysql.ER_UNKNOWN_ERROR, "hushsql: schema lookup failed")
+		}
+		if !strings.HasSuffix(strings.ToLower(column), sqlx.BidxSuffix) {
+			continue
+		}
+		for _, n := range ic.Names {
+			if strings.EqualFold(n, index) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func (e *hushEngine) Prepare(sql string) (*Prepared, error) {

@@ -42,7 +42,7 @@ roles:
   mailer: {actions: [SEND_MAIL], plaintext_budget: 0}
   plain: {plaintext_budget: 0}
   low: {plaintext_budget: 3/min}
-  scoped: {plaintext_budget: 2/min, budget_scope: session}
+  scoped: {plaintext_budget: 2/min, budget_scope: session, plaintext_budget_role_max: 5/min}
 shapes: {mode: learn, file: /var/lib/hushsql/shapes.json}
 audit: {path: /var/lib/hushsql/audit.jsonl, key: /etc/hushsql/secrets/audit.key, sync: always, on_failure: reject}
 smtp:

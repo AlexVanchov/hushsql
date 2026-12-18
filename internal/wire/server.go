@@ -53,6 +53,7 @@ type Server struct {
 	ln      net.Listener
 	conns   map[net.Conn]*session
 	perUser map[string]int
+	preAuth map[string]int // connections per source that have not logged in
 	closed  bool
 	wg      sync.WaitGroup
 }
@@ -62,7 +63,7 @@ func New(pol *policy.Policy, pool *backend.Pool, newEngine EngineFactory) (*Serv
 		newEngine = PassThrough
 	}
 	s := &Server{pol: pol, pool: pool, newEngine: newEngine, lim: pol.Limits.WithDefaults(),
-		conns: map[net.Conn]*session{}, perUser: map[string]int{}}
+		conns: map[net.Conn]*session{}, perUser: map[string]int{}, preAuth: map[string]int{}}
 	var err error
 	if s.auth, err = newAuthState(pol); err != nil {
 		return nil, err
@@ -82,8 +83,12 @@ func New(pol *policy.Policy, pool *backend.Pool, newEngine EngineFactory) (*Serv
 	if err := ms.SetInitialStatus(mysql.SERVER_STATUS_AUTOCOMMIT); err != nil {
 		return nil, err
 	}
-	// Checked against the declared length, before the payload is read.
-	ms.MaxAllowedPacket = max(s.lim.MaxPacketBytes, 0)
+	// Checked against the declared length, before the payload is read. A
+	// handshake needs little; open() raises it once the client is known.
+	ms.MaxAllowedPacket = preAuthPacketBytes
+	if n := s.lim.MaxPacketBytes; n > 0 && n < preAuthPacketBytes {
+		ms.MaxAllowedPacket = n
+	}
 	// A cursor would keep a whole result per open statement.
 	ms.SetCursorsEnabled(false)
 	if err := ms.SetCapability(mysql.CLIENT_FOUND_ROWS); err != nil {
@@ -130,14 +135,24 @@ func (s *Server) Serve(ln net.Listener) error {
 			refuse(nc, mysql.ER_CON_COUNT_ERROR, CodeLimit+": resource limit exceeded: "+limitText["connections"])
 			continue
 		}
+		src := authn.SourceKey(nc.RemoteAddr())
 		// Before the handshake: a locked-out source costs no hashing.
-		if s.auth.limiter.Blocked(authn.SourceKey(nc.RemoteAddr())) {
+		if s.auth.limiter.Blocked(src) {
 			s.mu.Unlock()
 			metrics.ConnectionsRejected.Inc("lockout")
-			refuse(nc, mysql.ER_HOST_IS_BLOCKED, "hushsql: too many failed logins from this address, try again later")
+			refuse(nc, mysql.ER_HOST_IS_BLOCKED, blockedText)
 			continue
 		}
-		sess := &session{srv: s, stmts: map[*stmt.PreparedStmt]*Prepared{},
+		// One address cannot hold every slot without logging in.
+		if policy.Over(s.preAuth[src]+1, s.lim.MaxUnauthenticatedPerSource) {
+			s.mu.Unlock()
+			metrics.ConnectionsRejected.Inc("limit")
+			metrics.LimitsHit.Inc("unauthenticated")
+			refuse(nc, mysql.ER_CON_COUNT_ERROR, CodeLimit+": resource limit exceeded: "+limitText["unauthenticated"])
+			continue
+		}
+		s.preAuth[src]++
+		sess := &session{srv: s, stmts: map[*stmt.PreparedStmt]*Prepared{}, src: src,
 			nc: &clientConn{Conn: nc, writeTimeout: time.Duration(s.lim.ClientWriteTimeout)}}
 		s.conns[nc] = sess
 		s.wg.Add(1)
@@ -200,6 +215,7 @@ func (s *Server) handle(nc net.Conn, sess *session) {
 		}
 		_ = nc.Close()
 		sess.release()
+		s.loggedIn(sess)
 		s.mu.Lock()
 		delete(s.conns, nc)
 		s.mu.Unlock()
@@ -238,6 +254,8 @@ func (a *authHandler) OnAuthFailure(*server.Conn, error) {}
 
 type session struct {
 	srv    *Server
+	src    string // limiter key of the client address
+	authed bool   // no longer counted as unauthenticated
 	nc     *clientConn
 	conn   *server.Conn
 	be     *backend.Conn
@@ -258,6 +276,8 @@ func (s *session) open(c *server.Conn) error {
 	if u == nil {
 		return server.ErrAccessDenied
 	}
+	s.srv.loggedIn(s)
+	c.MaxAllowedPacket = max(s.srv.lim.MaxPacketBytes, 0)
 	if s.conn != nil {
 		// COM_CHANGE_USER: nothing of the previous user's session survives.
 		s.stmts = map[*stmt.PreparedStmt]*Prepared{}

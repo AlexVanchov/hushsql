@@ -42,8 +42,26 @@ var infoSchemaTables = map[string]bool{
 // against information_schema.
 var deniedBare = map[string]bool{"processlist": true}
 
-// deniedFuncs read server files.
-var deniedFuncs = map[string]bool{"load_file": true}
+// deniedFuncs read server files, wait, or take locks every session of the
+// shared backend account can see and block on.
+var deniedFuncs = map[string]bool{
+	"load_file": true, "sleep": true, "benchmark": true,
+	"get_lock": true, "release_lock": true, "release_all_locks": true, "is_free_lock": true, "is_used_lock": true,
+	"master_pos_wait": true, "source_pos_wait": true, "wait_for_executed_gtid_set": true,
+	"wait_until_sql_thread_after_gtids": true,
+}
+
+// tableOptionsAllowed are the table options any table may carry. Left out:
+// what reaches files or other servers (CONNECTION, DATA DIRECTORY,
+// TABLESPACE, UNION) and anything unknown.
+var tableOptionsAllowed = map[ast.TableOptionType]bool{
+	ast.TableOptionEngine: true, ast.TableOptionCharset: true, ast.TableOptionCollate: true,
+	ast.TableOptionAutoIncrement: true, ast.TableOptionComment: true, ast.TableOptionAvgRowLength: true,
+	ast.TableOptionCheckSum: true, ast.TableOptionCompression: true, ast.TableOptionKeyBlockSize: true,
+	ast.TableOptionMaxRows: true, ast.TableOptionMinRows: true, ast.TableOptionDelayKeyWrite: true,
+	ast.TableOptionRowFormat: true, ast.TableOptionStatsPersistent: true, ast.TableOptionStatsAutoRecalc: true,
+	ast.TableOptionStatsSamplePages: true, ast.TableOptionPackKeys: true,
+}
 
 // fold lower-cases a name the way MySQL compares system schema names; it
 // errs towards matching.
@@ -81,7 +99,7 @@ var showAllowed = map[ast.ShowStmtType]bool{
 	ast.ShowVariables: true, ast.ShowStatus: true, ast.ShowCollation: true, ast.ShowCreateTable: true,
 	ast.ShowCreateView: true, ast.ShowCreateDatabase: true, ast.ShowGrants: true, ast.ShowTriggers: true,
 	ast.ShowProcedureStatus: true, ast.ShowFunctionStatus: true, ast.ShowIndex: true, ast.ShowEvents: true,
-	ast.ShowPrivileges: true, ast.ShowProfile: true, ast.ShowProfiles: true,
+	ast.ShowPrivileges: true,
 }
 
 // stmtAllowed is the list of statement kinds that may reach the backend;
@@ -147,6 +165,13 @@ func adminCheck(stmt ast.StmtNode) *Reject {
 			return errAdmin
 		}
 	}
+	for _, o := range f.tableOpts {
+		// InnoDB only: other engines write outside the data directory's
+		// transactions (MyISAM, CSV), drop rows (BLACKHOLE) or call out (FEDERATED).
+		if !tableOptionsAllowed[o.Tp] || (o.Tp == ast.TableOptionEngine && !strings.EqualFold(o.StrValue, "innodb")) {
+			return errAdmin
+		}
+	}
 	return nil
 }
 
@@ -171,6 +196,10 @@ func Guard(sql string) (rej *Reject) {
 	if hasVersionComment(sql) {
 		return unparseable("version comments are not allowed")
 	}
+	r, hint := scanText(sql)
+	if r != nil {
+		return r
+	}
 	p := parsers.Get().(*parser.Parser)
 	stmts, _, err := p.ParseSQL(sql)
 	parsers.Put(p)
@@ -187,6 +216,9 @@ func Guard(sql string) (rej *Reject) {
 		if err := checkSet(s); err != nil {
 			return err.(*Reject)
 		}
+	}
+	if hint {
+		return errAdmin
 	}
 	return adminCheck(stmts[0])
 }

@@ -223,22 +223,32 @@ PY
 # hushsql check on the template, in the server image, with those variables and files.
 # The revocation directory of the kit replaces the one the test service mounts at the same path.
 mkdir -p "$OUT/kit-revocation"
+# A copy with a fixed mode: the template holds no password, so it may be readable, never writable by others.
+install -m 644 "$KIT/hushsql.yaml" "$OUT/kit-policy.yaml"
 kit_check() {
   $C run --rm --no-deps -T -v "$OUT/kit:/run/secrets:ro" -v "$OUT/kit-revocation:/etc/hushsql/revocation:ro" \
-    -v "$PWD/$KIT/hushsql.yaml:/etc/hushsql/production.yaml:ro" "$@" \
+    -v "$OUT/kit-policy.yaml:/etc/hushsql/production.yaml:ro" "$@" \
     hushsql check -config /etc/hushsql/production.yaml 2>&1
 }
 kit_vars=(-e HUSHSQL_BACKEND_ADDR=db.internal.test:3306 -e HUSHSQL_BACKEND_USER=hushproxy -e HUSHSQL_BACKEND_PASSWORD=gate6-backend-password
   -e HUSHSQL_TOKEN_ISSUER=https://auth.internal.test -e HUSHSQL_TOKEN_AUDIENCE=hushsql)
 rc=0; out=$(kit_check "${kit_vars[@]}" -e "HUSHSQL_APP_PASSWORD_HASH=$kit_hash") || rc=$?
 [ "$rc" -ne 0 ] && echo "$out" | grep -q 'revoked_file' || { echo "$out" | tail -2; fail "kit: a missing revocation list is not refused"; }
-(umask 077; printf '# one jti per line, or sub:<id>\n' >"$OUT/kit-revocation/revoked.txt")
+(umask 077; : >"$OUT/kit-revocation/revoked.txt")
+rc=0; out=$(kit_check "${kit_vars[@]}" -e "HUSHSQL_APP_PASSWORD_HASH=$kit_hash") || rc=$?
+[ "$rc" -ne 0 ] && echo "$out" | grep -q 'revoked_file.*no end line' || { echo "$out" | tail -2; fail "kit: a revocation list without its end line is not refused"; }
+# The command from the kit's instructions.
+(umask 077; printf '#end 0\n' >"$OUT/kit-revocation/revoked.txt.new") && mv "$OUT/kit-revocation/revoked.txt.new" "$OUT/kit-revocation/revoked.txt"
 out=$(kit_check "${kit_vars[@]}" -e "HUSHSQL_APP_PASSWORD_HASH=$kit_hash") || { echo "$out" | tail -3; fail "kit: hushsql check refuses the template"; }
 echo "$out" | grep -q '^OK /etc/hushsql/production.yaml' || fail "kit: check prints no OK line"
 rc=0; out=$(kit_check "${kit_vars[@]}") || rc=$?
 [ "$rc" -ne 0 ] && echo "$out" | grep -q 'environment variable HUSHSQL_APP_PASSWORD_HASH is not set' || { echo "$out" | tail -2; fail "kit: an unset variable is not refused by name"; }
 rc=0; out=$(kit_check "${kit_vars[@]}" -e HUSHSQL_APP_PASSWORD_HASH=CHANGE_ME) || rc=$?
 [ "$rc" -ne 0 ] && echo "$out" | grep -q 'CHANGE_ME placeholder' || { echo "$out" | tail -2; fail "kit: a CHANGE_ME value is not refused"; }
+chmod 664 "$OUT/kit-policy.yaml"
+rc=0; out=$(kit_check "${kit_vars[@]}" -e "HUSHSQL_APP_PASSWORD_HASH=$kit_hash") || rc=$?
+[ "$rc" -ne 0 ] && echo "$out" | grep -q 'must not be writable by group or others' || { echo "$out" | tail -2; fail "kit: a group-writable policy is not refused"; }
+chmod 644 "$OUT/kit-policy.yaml"
 chmod 644 "$OUT/kit/audit.key"
 rc=0; out=$(kit_check "${kit_vars[@]}" -e "HUSHSQL_APP_PASSWORD_HASH=$kit_hash") || rc=$?
 [ "$rc" -ne 0 ] && echo "$out" | grep -q 'must not be accessible by group or others' || { echo "$out" | tail -2; fail "kit: a readable audit key is not refused"; }
@@ -246,6 +256,6 @@ if echo "$out" | grep -qF -e gate6-backend-password -e gate6-kit-password; then 
 grep -q "CHANGE_ME" "$KIT/backend-account.sql" && grep -q "REQUIRE SSL" "$KIT/backend-account.sql" || fail "kit: backend-account.sql"
 grep -q '^ExecStart=/usr/local/bin/hushsql -config ' "$KIT/hushsql.service" || fail "kit: hushsql.service"
 echo "kit: deploy/production compose file valid (non-root, read-only, loopback ports only); hushsql check accepts the template with env and key files,"
-echo "     and refuses a missing revocation list, an unset variable, a CHANGE_ME value and a group-readable key"
+echo "     and refuses a missing or unterminated revocation list, an unset variable, a CHANGE_ME value, a group-writable policy and a group-readable key"
 
 echo "GATE 6 PASS"

@@ -86,6 +86,17 @@ type Plan struct {
 	Insert *InsertPlan
 	Update *UpdatePlan
 	Token  *Value // ActionToken: the token value (NULL or '' clears)
+
+	// Indexes names indexes of a protected table the statement drops,
+	// renames or hides; the server refuses those over a blind-index column.
+	Indexes *IndexCheck
+}
+
+// IndexCheck is a lookup the classifier cannot do itself (no I/O).
+type IndexCheck struct {
+	Schema string // empty: the session's database
+	Table  string
+	Names  []string
 }
 
 // Stmt is one backend statement with '?' placeholders.

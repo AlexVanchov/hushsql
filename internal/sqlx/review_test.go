@@ -115,9 +115,9 @@ func TestReviewProbesRejected(t *testing.T) {
 		"SELECT email FROM customers # x\n ORDER BY email",
 		"SELECT 1 --email FROM customers",
 		"SELECT 1 --\t\n, HEX(email) FROM customers",
-		"SELECT EMAİL__BİDX FROM customers",
-		"SELECT name, COUNT(*) FROM customers GROUP BY EMAİL__BİDX",
-		"UPDATE customers SET İD = 7 WHERE id = 1",
+		"SELECT `EMAİL__BİDX` FROM customers",
+		"SELECT name, COUNT(*) FROM customers GROUP BY `EMAİL__BİDX`",
+		"UPDATE customers SET `İD` = 7 WHERE id = 1",
 		"SELECT name AS email FROM customers ORDER BY email",
 		"SELECT email e FROM customers ORDER BY e",
 		"SELECT email e FROM customers GROUP BY e",
@@ -230,7 +230,7 @@ func TestReviewProbesRejected(t *testing.T) {
 		"SELECT name FROM customers WHERE id = @subject_token",
 	)
 	// Sensitive columns reached through a folded name are still recognised.
-	for _, q := range []string{"SELECT EMAİL FROM customers", "SELECT name FROM customers WHERE EMAİL = 'x'"} {
+	for _, q := range []string{"SELECT `EMAİL` FROM customers", "SELECT name FROM customers WHERE `EMAİL` = 'x'"} {
 		p := classify(t, q)
 		if p.Action != ActionRewrite || len(p.Sensitive) != 1 {
 			t.Errorf("%q: action %d sensitive %v", q, p.Action, p.Sensitive)

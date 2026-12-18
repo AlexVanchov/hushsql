@@ -25,9 +25,12 @@ chmod 600 "$d/master.key" "$d/master-2.key" "$d/audit.key" "$d/auth.key" "$d/aut
 mkdir -p "$d/revocation"
 chmod 700 "$d/revocation"
 # HUSH_RESET_REVOCATIONS=1 empties the list (gate-0): the directory outlives the volumes.
-if [ -n "${HUSH_RESET_REVOCATIONS:-}" ] || [ ! -e "$d/revocation/revoked.txt" ]; then
+# A list without its "#end <count>" line is from before that line was required.
+if [ -n "${HUSH_RESET_REVOCATIONS:-}" ] || ! grep -q '^#end [0-9][0-9]*$' "$d/revocation/revoked.txt" 2>/dev/null; then
   rm -f "$d/revocation"/*
-  (umask 077; printf '# revoked subject tokens: one jti per line, or sub:<id>\n' > "$d/revocation/revoked.txt")
+  # Written beside the list and renamed: the server never reads a partial file.
+  (umask 077; printf '# revoked subject tokens: one jti per line, or sub:<id>; last line: #end <number of entries>\n#end 0\n' > "$d/revocation/revoked.txt.new")
+  mv "$d/revocation/revoked.txt.new" "$d/revocation/revoked.txt"
 fi
 
 new_ca() { # key file, certificate file, common name
@@ -67,5 +70,7 @@ if [ ! -s "$d/wrong-ca.pem" ]; then
 fi
 cp "$d/ca.pem" "$d/mysql-ca.pem"
 chmod 600 "$d/ca.pem" "$d/ca-key.pem" "$d/tls-cert.pem" "$d/tls-key.pem" "$d/wrong-ca.pem"
+# The test policies hold test passwords: the server refuses them unless they are private (git keeps no modes).
+chmod 600 deploy/hushsql.yaml deploy/hushsql-enforce.yaml deploy/hushsql-auditfull.yaml deploy/rotate/*.yaml
 # mysqld runs as another user inside its container and must read these three (test key only).
 chmod 644 "$d/mysql-ca.pem" "$d/mysql-cert.pem" "$d/mysql-key.pem"

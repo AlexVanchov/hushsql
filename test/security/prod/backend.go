@@ -362,8 +362,8 @@ func registerBackend() {
 			"SELECT * FROM Performance_Schema . Threads",
 			"SELECT * FROM `information_schema`.`PROCESSLIST`",
 			"SELECT * FROM Information_Schema . ProcessList",
-			"SELECT * FROM İNFORMATİON_SCHEMA.PROCESSLIST",
-			"SELECT * FROM information_schema.PROCESSLİST",
+			"SELECT * FROM `İNFORMATİON_SCHEMA`.PROCESSLIST",
+			"SELECT * FROM information_schema.`PROCESSLİST`",
 			"SELECT * FROM processlist",
 			"SELECT * FROM SYS.SESSION",
 			"SELECT * FROM `sys`.`session`",
@@ -500,15 +500,12 @@ func registerBackend() {
 		}
 		defer b.Close()
 
-		if _, err := a.Execute("SELECT GET_LOCK('hush-prod-residual', 0)"); err != nil {
-			return err
+		// Named locks were one such channel; the functions are now rejected.
+		for _, q := range []string{"SELECT GET_LOCK('hush-prod-residual', 0)", "SELECT IS_USED_LOCK('hush-prod-residual')"} {
+			if _, err := a.Execute(q); wantHSH(err, hsh007) != nil {
+				return fmt.Errorf("%s: %v", q, wantHSH(err, hsh007))
+			}
 		}
-		used, err := scalar(b, "SELECT IS_USED_LOCK('hush-prod-residual') IS NOT NULL")
-		if err != nil {
-			return err
-		}
-		_, _ = a.Execute("SELECT RELEASE_LOCK('hush-prod-residual')")
-		info("named locks are shared between proxy sessions (IS_USED_LOCK sees another session's lock): %s", used)
 
 		rows, err := scalar(b, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'hushtest' AND table_name = '"+table+"' AND table_rows IS NOT NULL")
 		if err != nil {

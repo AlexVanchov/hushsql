@@ -38,6 +38,7 @@ type Column struct {
 	Name      string // backend column name; its index column is Name + "__bidx"
 	Policy    string // policy column name, the name ciphertexts are bound to
 	Normalize string
+	NoIndex   bool // no blind-index column on the backend: counted, never rotated
 }
 
 // Target is one backend table that holds a protected table.
@@ -48,6 +49,8 @@ type Target struct {
 	Subject    string // backend subject column
 	SubjectInt bool   // integer column: subjects are bound as numbers
 	Columns    []Column
+	// Unrotated columns exist on the backend but cannot be rotated.
+	Unrotated []Column
 }
 
 func (t Target) String() string { return t.Schema + "." + t.Table }
@@ -158,6 +161,11 @@ func (r *runner) column() error {
 		if err != nil {
 			return err
 		}
+		// A subject type that compares otherwise than it sorts (a float)
+		// would return failed rows for ever.
+		if n := len(cells); n > 0 && cur.Set && cells[n-1].Subject == cur.Subject && bytes.Equal(cells[n-1].Stored, cur.Stored) {
+			return errors.New("rotate: the scan of " + r.t.String() + " makes no progress (subject column type?)")
+		}
 		for _, cell := range cells {
 			// The cursor moves past failed rows too, so the scan ends.
 			cur = Cursor{Set: true, Subject: cell.Subject, Stored: cell.Stored}
@@ -230,6 +238,10 @@ func (r *runner) cell(cell Cell, depth int) error {
 	if err != nil {
 		return err
 	}
+	// The index below is made for r.current: the value must match it.
+	if id, ok := crypt.StoredKeyID(stored); !ok || id != r.current {
+		return errors.New("rotate: the current key changed during the run")
+	}
 	bidx, err := r.eng.BlindIndexKey(r.current, r.t.Policy, r.c.Policy, []byte(norm))
 	if err != nil {
 		return err
@@ -295,9 +307,10 @@ func (r *runner) hasKey(id uint32) bool {
 
 // ColumnStatus is the key-id census of one column.
 type ColumnStatus struct {
-	Target string
-	Column string
-	Counts Counts
+	Target    string
+	Column    string
+	Counts    Counts
+	Unrotated bool
 }
 
 type Status struct {
@@ -322,8 +335,31 @@ func Census(st Store, eng *crypt.Engine, targets []Target) (Status, error) {
 			}
 			s.Columns = append(s.Columns, ColumnStatus{Target: t.String(), Column: c.Name, Counts: n})
 		}
+		for _, c := range t.Unrotated {
+			n, err := st.Counts(t, c)
+			if err != nil {
+				return s, err
+			}
+			s.Columns = append(s.Columns, ColumnStatus{Target: t.String(), Column: c.Name, Counts: n, Unrotated: true})
+		}
 	}
 	return s, nil
+}
+
+// Stranded is the part of Remaining in columns the tool does not rotate.
+func (s Status) Stranded() uint64 {
+	var n uint64
+	for _, c := range s.Columns {
+		if !c.Unrotated {
+			continue
+		}
+		for id, v := range c.Counts.ByKey {
+			if id != s.Current {
+				n += v
+			}
+		}
+	}
+	return n
 }
 
 // Remaining is the number of readable-format values not under the current key.
@@ -380,13 +416,17 @@ func (s Status) Print(w io.Writer) {
 		if len(parts) == 0 {
 			parts = append(parts, "no values")
 		}
+		name := c.Column
+		if c.Unrotated {
+			name += " (no blind-index column, not rotated)"
+		}
 		if c.Counts.Malformed > 0 {
 			parts = append(parts, fmt.Sprintf("malformed: %d", c.Counts.Malformed))
 		}
 		if c.Counts.NoSubject > 0 {
 			parts = append(parts, fmt.Sprintf("without subject: %d", c.Counts.NoSubject))
 		}
-		fmt.Fprintf(w, "%s.%s: %s\n", c.Target, c.Column, strings.Join(parts, ", "))
+		fmt.Fprintf(w, "%s.%s: %s\n", c.Target, name, strings.Join(parts, ", "))
 	}
 	if used := s.InUse(); len(used) > 0 {
 		fmt.Fprintf(w, "key ids still in use besides the current one: %s (%d values)\n", joinIDs(used), s.Remaining())

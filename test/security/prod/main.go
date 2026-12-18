@@ -160,6 +160,12 @@ func main() {
 			err = drain()
 		case "auditfull":
 			err = auditFull()
+		case "second":
+			// Only the cases of the second review.
+			registerSecond()
+			registerLockoutOpen()
+			runCases()
+			return
 		default:
 			err = fmt.Errorf("unknown mode %q", os.Args[1])
 		}
@@ -171,6 +177,10 @@ func main() {
 	}
 	registerBackend()
 	registerHardened()
+	runCases()
+}
+
+func runCases() {
 	failed := 0
 	for i, c := range cases {
 		err := func() (err error) {

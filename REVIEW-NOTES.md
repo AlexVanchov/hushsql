@@ -181,3 +181,80 @@ In every case below, the server stayed up and later connections worked. "INFO" l
   - Now: it stops recording at 10 000 shapes (`max_shapes`), logs that once and counts each shape left out; statements still run. Unit test: `TestShapesCap`.
 - **Not in the review, added with the limits:** connection counts (200 in total, 100 per user), a login that never completes (10 s), idle sessions (1 h), statement time (`statement_timeout`, 5 m), and a backend that has no free connections (clean error 1040). Tests: `limits:connections_per_user`, `limits:silent_client_dropped_at_handshake`, `limits:statement_timeout`, `limits:backend_exhaustion_is_a_clean_error`; the total and idle limits are unit tests (`TestConnectionLimits`, `TestTimeouts`).
 - **Nesting depth is bounded**, so it is not in this list. The parser rejects ASTs deeper than about 10 000 levels with `HSH004`. This was measured up to 1 000 000 levels of parentheses, `NOT`, `+` and `OR` chains, with no crash. At 9 000 levels the backend itself refuses a `+` chain (1436, thread stack).
+
+## Second review (hardening)
+
+A second review of the hardened server listed eleven findings, four informational items and one open question. Each was checked against the code first. The black-box cases are in `test/security/prod/second.go` (`second:*`, and `auth:lockout_covers_connections_already_open`); they run in gate 5 with the other `hardened` cases. Unit tests are named `TestSecond*` in `internal/sqlx`, `internal/wire`, `internal/subject`, `internal/policy`, `internal/rotate` and `cmd/hushsql`.
+
+Every test named below was run against the code from before its fix and failed there, with these exceptions: `second:rename_view_and_shadowing_stay_rejected`, `second:teardown` and `TestSecondProtectedTableDDLIsRecorded` passed, because those parts of finding 1 were already handled; `TestSecondShapesModeOverride` and `TestSecondDecoyFollowsVerifierParameters` could not be built before the change, since they call functions it added; the `internal/fsafe` tests were written together with that package; the extension of `budget:session_scope_gives_each_session_its_own`, the two `PRIMARY` probes in `second:destructive_alter_options_rejected_on_protected_tables` (their unit test did fail first) and the new refusal checks in the gate 5 and gate 6 scripts were not run against the old server; `second:index_change_prepared_before_the_table_was_recreated` passed before any change, because a prepared statement is classified again after DDL through the proxy.
+
+### Findings
+
+- **1. Protected rows removed without an audit entry.** Severity: medium. Status: confirmed in part, fixed.
+  - Confirmed: `DROP DATABASE` and `ALTER DATABASE` reached the backend (the test account's grants refused them with 1044; a wider grant would not have). `ALTER TABLE <protected> ADD … FOREIGN KEY … ON DELETE CASCADE` was accepted, and `CREATE TABLE` of a protected table did not look at foreign keys at all, so a `DELETE` on the parent table removed protected rows with no entry, also under `on_failure: reject`.
+  - Not confirmed: `RENAME TABLE`, a view or a `CREATE TABLE … LIKE`/`AS SELECT` with a protected name, partition and tablespace DDL and generated columns were already `HSH001`; `TRUNCATE` and `DROP TABLE` with several tables already wrote their entries. `CREATE TRIGGER` and events do not parse (`HSH004`).
+  - Fix: `DROP`/`ALTER DATABASE` are `HSH007` while a table is protected (D157). Foreign keys of a protected table may only restrict (D158).
+  - Remaining: a cascading key or a trigger created on the backend directly is not seen by the proxy.
+  - Tests: `TestSecondDatabaseDDL`, `TestSecondForeignKeyActions`, `TestSecondProtectedTableDDLIsRecorded`, `second:database_ddl_rejected_while_tables_are_protected`, `second:cascading_foreign_keys_rejected_on_protected_tables`, `second:rename_view_and_shadowing_stay_rejected`, `second:teardown`.
+- **2. Revocation file updated in place.** Severity: medium. Status: confirmed, fixed.
+  - A list that was being rewritten in place, or was cut short, loaded as a shorter list: tokens it should have named were accepted until the write finished.
+  - Fix: the last line must be `#end <number of entries>`; anything else makes the file unreadable and every token is refused (D163). The kit's instructions, `gen-keys.sh`, the gates and the example policy use the new format and replace the file by rename.
+  - Tests: `TestSecondRevocationListNeedsItsEndLine`, `TestSecondPartialRevocationListRefusesEveryToken`, `second:unterminated_or_malformed_revocation_list_refuses_every_token`; gate 6 checks that the kit refuses a list without its end line.
+- **3. `sub: <id>` revoked nothing.** Severity: low. Status: confirmed, fixed.
+  - A line `sub: 999` was stored as the subject " 999", which no token has. `SUB:999` was stored as a jti.
+  - Fix: a malformed line makes the whole file unreadable (D163). A `jti` with white space or control characters, or starting with `sub:` in any case, is refused at verification, so every accepted token can be named by a line.
+  - Tests: as for finding 2, and `TestSecondUnlistableJti`.
+- **4. Destructive `ALTER` options on protected tables.** Severity: low. Status: confirmed, fixed.
+  - `ALTER TABLE <protected> ENGINE=BLACKHOLE` and `ENGINE=MyISAM` reached MySQL, as did `CONVERT TO CHARACTER SET` and `DROP INDEX` of the index on a blind-index column. On the unfixed server `ALTER TABLE review_accounts DROP INDEX sec_uq` removed the `UNIQUE` the client had declared on `email`, and `ENGINE=MyISAM` converted the table.
+  - Fix: allow-lists of table options, InnoDB only, and a schema lookup for index names (D159). `CONNECTION`, `DATA DIRECTORY`, `INDEX DIRECTORY`, `TABLESPACE` and other engines are `HSH007` for every table.
+  - Remaining: the index lookup runs when a statement is prepared and again after DDL through the proxy; an index created on the backend directly between prepare and execute is not seen.
+  - Tests: `TestSecondAlterOptionsOnProtectedTable`, `TestSecondStorageOptions`, `second:destructive_alter_options_rejected_on_protected_tables`, `second:index_change_prepared_before_the_table_was_recreated`, `second:storage_options_rejected_for_every_table`.
+- **5. Statement time limit removable; waiting functions.** Severity: low. Status: confirmed, fixed.
+  - `SET max_execution_time=0`, `/*+ SET_VAR(max_execution_time=0) */`, `/*+ MAX_EXECUTION_TIME(…) */` and `SELECT SLEEP(…)` were accepted. The proxy's own deadline still ended the statement.
+  - Fix: an allow-list of session variables (D160), the three hints rejected, the lock and waiting functions rejected (D161), `SHOW PROFILE(S)` rejected. The four compatibility suites were traced on the backend first: they send only `SET NAMES`, `sql_mode` and `foreign_key_checks`.
+  - Tests: `TestSecondSessionVariables`, `TestSecondHints`, `TestSecondDeniedFunctions`, `second:session_variables_outside_the_list_rejected`, `second:waiting_and_locking_functions_rejected`.
+- **6. Connections that have not logged in.** Severity: low. Status: confirmed, fixed.
+  - One address could hold all `max_connections` slots in the handshake; a handshake packet could declare 16 MiB and the server waited for it; a login that timed out waiting for a hashing slot was counted as a wrong password, so a burst of slow logins could lock an address out.
+  - Fix: D164.
+  - Tests: `TestSecondUnauthenticatedPerSource`, `TestSecondDefaultUnauthenticatedCap`, `TestSecondHandshakePacketLimit`, `TestSecondBusySlotsAreNotFailedLogins`, `second:handshake_packets_are_small`, `second:unauthenticated_connections_per_source_capped`.
+- **7. Lockout checked only at accept.** Severity: low. Status: confirmed, fixed.
+  - A connection opened before the lockout logged in during it, and `COM_CHANGE_USER` kept guessing on an open session.
+  - Fix: D165.
+  - Tests: `TestSecondLockoutCoversOpenConnections`, `auth:lockout_covers_connections_already_open`.
+- **8. `budget_scope: session` resets on reconnect.** Severity: low. Status: confirmed, fixed with an optional setting.
+  - Fix: `plaintext_budget_role_max` (D166). Without it the behaviour is as before, and `REPORT.md` now says so.
+  - Tests: `TestSecondRoleMaximum`, `budget:session_scope_gives_each_session_its_own` (extended: the fifth reveal of the role in a third session is granted, the sixth is a mask).
+- **9. Decode errors quote a value.** Severity: low. Status: confirmed, fixed.
+  - The YAML library quoted the first seven characters of a scalar it could not convert, and a whole unknown anchor; the package's own duration, budget and scope messages quoted the full value.
+  - Fix: D167.
+  - Test: `TestSecondDecodeErrorsQuoteNoValue`.
+- **10. Policy file permissions.** Severity: low. Status: confirmed, fixed.
+  - The policy's mode was never looked at, and key files were checked with `stat` on the path and read later.
+  - Fix: D168. In a container the bind-mounted policy keeps its host mode, so the check works there as on a host; the kit's template holds no password and may stay readable.
+  - Tests: `TestSecondPolicyFilePermissions`, `internal/fsafe` (`TestReadPrivate`, `TestOpenDenyWrite`); gate 5 (`group-writable policy`, `readable policy with passwords`), gate 6 (kit).
+- **11. `hushsql rotate`.** Reviewed; one finding of medium severity (data loss by operator action), two hardening changes. Status: fixed (D173).
+  - A sensitive column without its blind-index column was skipped with a note and the run still ended "rotation complete"; retiring the old key then made its values unreadable.
+  - Tests: `TestSecondDiscoverKeepsUnindexedColumns`, `TestSecondCountsOfUnindexedColumn`, `TestSecondUnindexedValuesBlockCompletion`, `TestSecondScanWithoutProgressStops`, `TestSecondCurrentKeyChangeStopsTheRun`.
+
+### Informational items
+
+- **Decoy timing with other argon2 parameters.** Fixed (D169). Tests: `TestSecondVerifierParametersMustAgree`, `TestSecondDecoyFollowsVerifierParameters`.
+- **`HUSHSQL_SHAPES_MODE` could turn enforcement off silently.** Fixed (D172). Test: `TestSecondShapesModeOverride`.
+- **Statement metric label taken from the error text.** Fixed (D171). Test: `TestSecondOutcomeLabels`.
+- **`COM_FIELD_LIST` on a protected table.** Now rejected and recorded (D170). Tests: `TestSecondFieldListOfProtectedTable`, `second:field_list_of_a_protected_table_rejected`.
+
+### Open question: `--` followed by a non-breaking space
+
+- Severity: medium. Status: a differential was found and closed.
+- Measured on MySQL 8.4: with a utf8mb4 connection `--<A0>x` and `--<85>x` are not comments (MySQL reads `- -` and a name); with latin1 they are. The TiDB parser reads a comment in both cases, and also accepts a lone 0xA0 as white space elsewhere.
+- On the unfixed server `SELECT 1 --<A0>x.id, email, email__bidx FROM hushlaravel.review_accounts <A0>x` was classified as `SELECT 1`, passed through, and returned ciphertext and blind indexes with no audit entry. No plaintext: the backend holds none.
+- Fix: D162.
+- Tests: `TestSecondNonASCIIOutsideQuotes`, `second:non_ascii_outside_quotes_rejected`.
+
+### Changes a client or operator can see
+
+- Rejected now: `SET` of a variable outside the list of D160, the hints `SET_VAR`/`MAX_EXECUTION_TIME`/`RESOURCE_GROUP`, the functions of D161, `SHOW PROFILE(S)`, engines other than InnoDB and the table options outside D159, `DROP`/`ALTER DATABASE` while tables are protected, cascading foreign keys and index changes on protected tables, `COM_FIELD_LIST` on a protected table, unquoted non-ASCII text.
+- More than 32 connections from one address in the handshake at once get 1040.
+- The revocation file needs its `#end <count>` line; an existing file without it refuses every token until it is replaced.
+- The server does not start with a policy that group or others can write, or can read while it holds a password or password verifier; with `password_hash` values of differing argon2 parameters; or with `HUSHSQL_SHAPES_MODE=learn` over `mode: enforce`.
+- `hushsql rotate` exits 1 while a sensitive column without an index column holds values under another key.

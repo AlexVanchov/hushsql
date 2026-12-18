@@ -50,10 +50,12 @@ shutdown: {grace: 10s}                                         # on SIGTERM: tim
 # limits:
 #   max_connections: 200                # client connections in total
 #   max_user_connections: 100           # per user
+#   max_unauthenticated_per_source: 32  # connections of one address that have not logged in yet
 #   handshake_timeout: 10s              # greeting to completed login
 #   idle_timeout: 1h                    # session without a command
 #   client_write_timeout: 1m            # a client that stops reading its result
 #   max_packet_bytes: 16777216          # refused from the packet header, before the body is read; the connection ends
+#                                       # (64 KiB until the client has logged in)
 #   max_query_bytes: 4194304            # statement text; checked after the packet is read
 #   max_prepared_statements: 1024       # open at once in one session
 #   max_parameters: 4096                # placeholders in a statement on a protected table
@@ -81,9 +83,13 @@ shutdown: {grace: 10s}                                         # on SIGTERM: tim
 #   audience: hushsql                   # default: aud not checked
 #   issuer: https://auth.example.test   # default: iss not checked
 #   max_lifetime: 15m                   # default: no limit; needs iat
-#   revoked_file: ./revoked.txt         # one jti per line, or sub:<id>; needs jti
+#   revoked_file: ./revoked.txt         # one jti per line, or sub:<id>; last line "#end <count>";
+#                                       # replace by rename, never edit in place; needs jti
 # roles:
 #   app: {plaintext_budget: 200/min, budget_scope: session}   # role (default) | user | session
+#   # With user or session scope a new login or connection starts a new counter;
+#   # plaintext_budget_role_max caps what the whole role reveals per minute.
+#   app: {plaintext_budget: 200/min, budget_scope: session, plaintext_budget_role_max: 2000/min}
 # audit:
 #   key: ./audit.key                    # hushsql keygen ./audit.key; not the master key
 #   sync: always                        # none (default) | interval | always

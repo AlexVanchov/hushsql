@@ -49,13 +49,60 @@ func checkSet(s *ast.SetStmt) error {
 			if err := checkCharsetValue(v.Value, false); err != nil {
 				return err
 			}
+		case name == "character_set_results":
+			if x, ok := v.Value.(*driver.ValueExpr); ok && x.Kind() == driver.KindNull {
+				break
+			}
+			if err := checkCharsetValue(v.Value, false); err != nil {
+				return err
+			}
 		case name == "collation_connection":
 			if err := checkCharsetValue(v.Value, true); err != nil {
 				return err
 			}
+		case name == "innodb_lock_wait_timeout":
+			if !intUpTo(v.Value, maxLockWait) {
+				return errAdmin
+			}
+		case !sessionVars[name]:
+			// Not on the list: it could lift the statement time limit, grow
+			// backend memory or change what the server's own statements do.
+			return errAdmin
 		}
 	}
 	return nil
+}
+
+// maxLockWait is MySQL's default innodb_lock_wait_timeout: a session may
+// shorten its lock waits, not extend them.
+const maxLockWait = 50
+
+// sessionVars are the system variables a client may set for its session,
+// besides the ones checkSet looks at by value.
+var sessionVars = map[string]bool{
+	"autocommit": true, "time_zone": true,
+	// The parser's names for SET [SESSION] TRANSACTION, then MySQL's own.
+	"tx_isolation": true, "tx_isolation_one_shot": true, "tx_read_only": true,
+	"transaction_isolation": true, "transaction_read_only": true,
+	"foreign_key_checks": true, "sql_safe_updates": true, "sql_notes": true, "sql_quote_show_create": true,
+	"wait_timeout": true, "interactive_timeout": true, "net_read_timeout": true, "net_write_timeout": true,
+	"group_concat_max_len": true, "lc_time_names": true, "default_week_format": true, "div_precision_increment": true,
+}
+
+// intUpTo reports an integer literal in 1..max, or DEFAULT.
+func intUpTo(e ast.ExprNode, max int64) bool {
+	switch x := e.(type) {
+	case *ast.DefaultExpr:
+		return true
+	case *driver.ValueExpr:
+		switch x.Kind() {
+		case driver.KindInt64:
+			return x.GetInt64() >= 1 && x.GetInt64() <= max
+		case driver.KindUint64:
+			return x.GetUint64() >= 1 && x.GetUint64() <= uint64(max)
+		}
+	}
+	return false
 }
 
 func literalString(e ast.ExprNode) (string, bool, bool) {

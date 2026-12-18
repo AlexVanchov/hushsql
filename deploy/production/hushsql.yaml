@@ -31,7 +31,8 @@ subject_tokens:
   audience: "${HUSHSQL_TOKEN_AUDIENCE}"
   issuer: "${HUSHSQL_TOKEN_ISSUER}"
   max_lifetime: 15m
-  # One jti per line, or sub:<id>. Replace it by rename; while it is missing every token is refused.
+  # One jti per line, or sub:<id>; the last line is "#end <number of entries>". Write a new file and
+  # rename it over this one: while it is missing, malformed or without that line every token is refused.
   revoked_file: /etc/hushsql/revocation/revoked.txt
 
 # Only verifiers are stored (hushsql passwd). One user per application; add yours here.
@@ -47,7 +48,7 @@ tables:
       phone: {normalize: digits, mask: last4}
 
 roles:
-  app: {plaintext_budget: 200/min, budget_scope: user}
+  app: {plaintext_budget: 200/min, budget_scope: user, plaintext_budget_role_max: 1000/min}
 
 # Start in learn mode and run the application's full test suite through the proxy, so that every
 # statement it sends on a protected table is recorded. Then set mode: enforce and restart: from

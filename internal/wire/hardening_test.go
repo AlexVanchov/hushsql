@@ -40,7 +40,7 @@ func newIssuer(t *testing.T) *issuer {
 		t.Fatal(err)
 	}
 	p := filepath.Join(t.TempDir(), "auth.pub")
-	if err := os.WriteFile(p, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0o644); err != nil {
+	if err := os.WriteFile(p, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return &issuer{priv: priv, pubPath: p}
@@ -61,7 +61,7 @@ func TestRevealRevalidatesSessionToken(t *testing.T) {
 	}
 	iss := newIssuer(t)
 	revoked := filepath.Join(t.TempDir(), "revoked.txt")
-	if err := os.WriteFile(revoked, nil, 0o644); err != nil {
+	if err := os.WriteFile(revoked, []byte("#end 0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	v, err := subject.New(subject.Config{PublicKey: iss.pubPath, Options: subject.Options{RevokedFile: revoked}})
@@ -107,7 +107,7 @@ func TestRevealRevalidatesSessionToken(t *testing.T) {
 	if got := e.cellValue(col, "12", ct); got != plain {
 		t.Fatalf("before revocation: %q", got)
 	}
-	if err := os.WriteFile(revoked, []byte("j-rev\n"), 0o644); err != nil {
+	if err := os.WriteFile(revoked, []byte("j-rev\n#end 1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	clock = clock.Add(time.Second)
@@ -129,7 +129,7 @@ func TestRevealRevalidatesSessionToken(t *testing.T) {
 	}
 
 	// Revocation of the whole subject.
-	if err := os.WriteFile(revoked, []byte("sub:12\n"), 0o644); err != nil {
+	if err := os.WriteFile(revoked, []byte("sub:12\n#end 1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	clock = clock.Add(time.Minute)
@@ -138,7 +138,7 @@ func TestRevealRevalidatesSessionToken(t *testing.T) {
 	}
 
 	// The list becomes unreadable: nothing is revealed until it is back.
-	os.WriteFile(revoked, nil, 0o644)
+	os.WriteFile(revoked, []byte("#end 0\n"), 0o644)
 	clock = clock.Add(time.Second)
 	if got := e.cellValue(col, "12", ct); got != plain {
 		t.Fatalf("cleared list: %q", got)

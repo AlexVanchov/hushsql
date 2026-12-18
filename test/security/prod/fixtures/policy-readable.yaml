@@ -1,0 +1,33 @@
+# Test fixture for scripts/gate-5.sh: the server must refuse to start with this policy.
+listen: ":3306"
+backend: {dsn: "hushproxy:hushproxy-test-backend@tcp(mysql:3306)/"}
+insecure: {allow_plaintext_clients: true, allow_plaintext_backend: true, allow_plaintext_passwords: true}
+keys: {provider: file, path: /etc/hushsql/secrets/master.key}
+subject_tokens: {alg: EdDSA, public_key: /etc/hushsql/secrets/auth.pub}
+users:
+  app: {password: app-test-password, role: app}
+  mailer: {password: mailer-test-password, role: mailer}
+  plain: {password: plain-test-password, role: plain}
+  low: {password: low-test-password, role: low}
+tables:
+  customers:
+    subject: id
+    sensitive:
+      email: {normalize: email, mask: email}
+      phone: {normalize: digits, mask: last4}
+  review_accounts:
+    subject: id
+    sensitive:
+      email: {normalize: email, mask: email}
+roles:
+  app: {plaintext_budget: 200/min}
+  mailer: {actions: [SEND_MAIL], plaintext_budget: 0}
+  plain: {plaintext_budget: 0}
+  low: {plaintext_budget: 3/min}
+shapes: {mode: learn, file: /var/lib/hushsql/shapes.json}
+audit: {path: /var/lib/hushsql/audit.jsonl}
+smtp:
+  host: mailsink:1025
+  from: noreply@hushsql.test
+  templates:
+    welcome: {subject: "Welcome", body: "Hello {{name}}"}

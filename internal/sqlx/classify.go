@@ -39,6 +39,10 @@ func Classify(sql string, pol *policy.Policy, schema SchemaFunc) (plan *Plan, er
 	if hasVersionComment(sql) {
 		return rejectPlan(unparseable("version comments are not allowed")), nil
 	}
+	r, hint := scanText(sql)
+	if r != nil {
+		return rejectPlan(r), nil
+	}
 	p := parsers.Get().(*parser.Parser)
 	stmts, _, perr := p.ParseSQL(sql)
 	parsers.Put(p)
@@ -73,6 +77,9 @@ func Classify(sql string, pol *policy.Policy, schema SchemaFunc) (plan *Plan, er
 			return rejectPlan(r), nil
 		}
 		return nil, err
+	}
+	if hint {
+		return rejectPlan(errAdmin), nil
 	}
 	if r := adminCheck(stmts[0]); r != nil {
 		return rejectPlan(r), nil
@@ -194,6 +201,11 @@ func (c *classifier) run() (*Plan, error) {
 		c.plan.Kind = KindUse
 	case *ast.ProcedureInfo:
 		return nil, unparseable("statement type is not allowed")
+	case *ast.DropDatabaseStmt, *ast.AlterDatabaseStmt:
+		// Would remove or change protected tables without naming one.
+		if len(c.pol.Tables) > 0 {
+			return nil, errAdmin
+		}
 	}
 
 	for _, tn := range c.f.tables {
@@ -239,7 +251,9 @@ func (c *classifier) run() (*Plan, error) {
 			break
 		}
 		err = c.plain()
-	case *ast.TruncateTableStmt, *ast.DropIndexStmt, *ast.LockTablesStmt:
+	case *ast.DropIndexStmt:
+		err = c.dropIndex(s)
+	case *ast.TruncateTableStmt, *ast.LockTablesStmt:
 		err = c.plain()
 	case *ast.AlterTableStmt:
 		err = c.alterTable(s)

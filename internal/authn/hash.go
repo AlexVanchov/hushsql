@@ -109,10 +109,21 @@ func (v *Verifier) Verify(password []byte) bool {
 	return subtle.ConstantTimeCompare(sum, v.sum) == 1
 }
 
+// Params returns the cost parameters: memory in KiB, passes, lanes.
+func (v *Verifier) Params() (memoryKiB, time uint32, threads uint8) {
+	return v.memory, v.time, v.threads
+}
+
 // Decoy returns a verifier with the default cost that matches no password
 // anyone knows: unknown users cost a login attempt the same work.
 func Decoy() *Verifier {
-	v := &Verifier{memory: DefaultMemoryKiB, time: DefaultTime, threads: DefaultThreads,
+	return DecoyLike(&Verifier{memory: DefaultMemoryKiB, time: DefaultTime, threads: DefaultThreads})
+}
+
+// DecoyLike is Decoy at the cost of like, for policies whose verifiers
+// were not made with the default parameters.
+func DecoyLike(like *Verifier) *Verifier {
+	v := &Verifier{memory: like.memory, time: like.time, threads: like.threads,
 		salt: make([]byte, saltLen), sum: make([]byte, keyLen)}
 	_, _ = rand.Read(v.salt)
 	_, _ = rand.Read(v.sum)

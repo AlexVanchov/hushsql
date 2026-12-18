@@ -103,7 +103,7 @@ func (h *fakeHandler) HandleQuery(q string) (*mysql.Result, error) {
 		h.c.SetInTransaction()
 	case q == "COMMIT":
 		h.c.ClearInTransaction()
-	case strings.HasPrefix(q, "SELECT SLEEP"):
+	case strings.HasPrefix(q, "SELECT slow"):
 		time.Sleep(3 * time.Second)
 	case q == "SELECT DATABASE()":
 		h.f.mu.Lock()

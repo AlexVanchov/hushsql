@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -83,12 +84,14 @@ func serve(args []string) error {
 		}
 		cr = crypt.NewEngine(kp)
 	}
-	if m := os.Getenv("HUSHSQL_SHAPES_MODE"); m != "" {
-		if m != policy.ShapesLearn && m != policy.ShapesEnforce {
-			return fmt.Errorf("HUSHSQL_SHAPES_MODE %q is not learn or enforce", m)
-		}
-		pol.Shapes.Mode = m
+	mode, changed, err := shapesMode(pol.Shapes.Mode, os.Getenv("HUSHSQL_SHAPES_MODE"))
+	if err != nil {
+		return err
 	}
+	if changed {
+		slog.Warn("shapes.mode overridden by HUSHSQL_SHAPES_MODE", "policy", pol.Shapes.Mode, "mode", mode)
+	}
+	pol.Shapes.Mode = mode
 	opt := wire.Options{Budgets: policy.NewBudgets(pol, nil)}
 	if pol.SubjectTokens.PublicKey != "" || len(pol.SubjectTokens.PublicKeys) > 0 {
 		if opt.Verifier, err = newVerifier(pol.SubjectTokens); err != nil {
@@ -184,4 +187,19 @@ func insecureWarnings(pol *policy.Policy) []string {
 		}
 	}
 	return w
+}
+
+// shapesMode applies HUSHSQL_SHAPES_MODE to the policy's mode. The
+// variable can turn enforcement on; turning it off takes the policy file,
+// so a stray environment cannot silently drop the protection.
+func shapesMode(file, env string) (mode string, changed bool, err error) {
+	switch env {
+	case "", file:
+		return file, false, nil
+	case policy.ShapesEnforce:
+		return env, true, nil
+	case policy.ShapesLearn:
+		return "", false, errors.New("HUSHSQL_SHAPES_MODE cannot change shapes.mode from enforce to learn; edit the policy")
+	}
+	return "", false, errors.New("HUSHSQL_SHAPES_MODE is not learn or enforce")
 }

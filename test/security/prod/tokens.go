@@ -29,12 +29,17 @@ func revokedFile() string {
 	return filepath.Join(env("HUSH_REVOKED_DIR", "/run/revocation"), "revoked.txt")
 }
 
-const revokedHeader = "# revoked subject tokens: one jti per line, or sub:<id>\n"
+const revokedHeader = "# revoked subject tokens: one jti per line, or sub:<id>; last line: #end <number of entries>\n"
 
 // writeRevoked replaces the list by rename, as an operator's tooling would.
 func writeRevoked(lines ...string) error {
 	tmp := revokedFile() + ".tmp"
-	if err := os.WriteFile(tmp, []byte(revokedHeader+strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+	body := revokedHeader
+	for _, l := range lines {
+		body += l + "\n"
+	}
+	body += fmt.Sprintf("#end %d\n", len(lines))
+	if err := os.WriteFile(tmp, []byte(body), 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, revokedFile())
@@ -364,7 +369,7 @@ func registerTokens() {
 
 	add("budget:session_scope_gives_each_session_its_own", func() error {
 		// The role allows 2 reveals a minute; windows are fixed minutes, so start early in one.
-		if sec := time.Now().Second(); sec >= 50 {
+		if sec := time.Now().Second(); sec >= 45 {
 			time.Sleep(time.Duration(61-sec) * time.Second)
 		}
 		for i := 0; i < 2; i++ {
@@ -383,7 +388,20 @@ func registerTokens() {
 				return fmt.Errorf("session %d: %v", i+1, err)
 			}
 		}
-		return nil
+		// Reconnecting gives a new counter, but the role's maximum of 5 a
+		// minute holds across sessions: one more reveal, then masks.
+		return session(scopedU, func(c *client.Conn) error {
+			if err := setToken(c, testkit.SignToken(key1, edHdr, claimsFor("1"))); err != nil {
+				return err
+			}
+			if err := wantReveal(c, "1", true); err != nil {
+				return fmt.Errorf("session 3, fifth reveal of the role: %v", err)
+			}
+			if err := wantReveal(c, "1", false); err != nil {
+				return fmt.Errorf("session 3, past plaintext_budget_role_max: %v", err)
+			}
+			return nil
+		})
 	})
 }
 

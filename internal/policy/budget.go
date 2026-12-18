@@ -13,6 +13,7 @@ type Budgets struct {
 	mu     sync.Mutex
 	limits map[string]int
 	scopes map[string]string
+	maxima map[string]int // role-wide cap for user and session scope
 	used   map[string]int
 	window int64
 	now    func() time.Time
@@ -22,11 +23,12 @@ func NewBudgets(p *Policy, now func() time.Time) *Budgets {
 	if now == nil {
 		now = time.Now
 	}
-	b := &Budgets{limits: map[string]int{}, scopes: map[string]string{}, used: map[string]int{}, now: now}
+	b := &Budgets{limits: map[string]int{}, scopes: map[string]string{}, maxima: map[string]int{}, used: map[string]int{}, now: now}
 	if p != nil {
 		for name, r := range p.Roles {
 			b.limits[name] = r.PlaintextBudget
 			b.scopes[name] = r.BudgetScope
+			b.maxima[name] = r.BudgetRoleMax
 		}
 	}
 	return b
@@ -64,6 +66,14 @@ func (b *Budgets) TakeFor(role, user string, session uint32) bool {
 	}
 	if b.used[key] >= limit {
 		return false
+	}
+	// A new session or another user starts a new counter; the role's
+	// maximum is what reconnecting cannot reset.
+	if max := b.maxima[role]; key != role && max > 0 {
+		if b.used[role] >= max {
+			return false
+		}
+		b.used[role]++
 	}
 	b.used[key]++
 	return true

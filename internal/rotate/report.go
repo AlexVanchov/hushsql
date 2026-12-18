@@ -57,6 +57,10 @@ func ReportSummary(w io.Writer, st Store, eng *crypt.Engine, targets []Target, o
 	case opt.DryRun:
 		fmt.Fprintln(w, "dry run: nothing was written")
 		return 0, sum, nil
+	case census.Stranded() > 0:
+		// Retiring the old key would make these unreadable.
+		fmt.Fprintf(w, "rotation incomplete: %d values under another key are in columns this tool does not rotate\n", census.Stranded())
+		return 1, sum, nil
 	case sum.Remaining > 0:
 		fmt.Fprintln(w, "rotation incomplete: values were written under another key meanwhile, run again")
 		return 1, sum, nil

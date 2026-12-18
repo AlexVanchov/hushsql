@@ -25,7 +25,10 @@ type facts struct {
 	schemas  []string // every schema qualifier and database name, as written
 	funcs    []*ast.FuncCallExpr
 	intoFile bool // SELECT ... INTO OUTFILE or DUMPFILE
-	global   bool // assignment to a global, persisted or instance variable
+	// table options anywhere, partition definitions included
+	tableOpts []*ast.TableOption
+	refs      []*ast.ReferenceDef
+	global    bool // assignment to a global, persisted or instance variable
 }
 
 var (
@@ -113,6 +116,10 @@ func (f *facts) note(x any) {
 		if n.FnName.L == sendMailName {
 			f.sendMail = append(f.sendMail, n)
 		}
+	case *ast.TableOption:
+		f.tableOpts = append(f.tableOpts, n)
+	case *ast.ReferenceDef:
+		f.refs = append(f.refs, n)
 	case *ast.SelectIntoOption:
 		if n.Tp != ast.SelectIntoVars {
 			f.intoFile = true

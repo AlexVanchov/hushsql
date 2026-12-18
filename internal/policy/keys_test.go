@@ -78,7 +78,7 @@ func TestKeyRingRejects(t *testing.T) {
 		"ring is a list":         {"{ring: [/k/1], current: 1}", "must map key ids"},
 		"ring is a scalar":       {"{ring: /k/1, current: 1}", "must map key ids"},
 		"too many keys":          {many, "more than 16"},
-		"unknown field":          {"{ring: {1: /k/1}, current: 1, active: 1}", "not found"},
+		"unknown field":          {"{ring: {1: /k/1}, current: 1, active: 1}", "unknown field active"},
 	} {
 		_, err := Parse([]byte(keysPolicy(c.keys)))
 		if err == nil || !strings.Contains(err.Error(), c.want) {

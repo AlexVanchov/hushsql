@@ -26,15 +26,15 @@ type Duration time.Duration
 
 func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
 	if n.Kind != yaml.ScalarNode {
-		return errors.New("duration must be a string such as 15m")
+		return fmt.Errorf("line %d: duration must be a string such as 15m", n.Line)
 	}
 	v, err := time.ParseDuration(n.Value)
 	if err != nil || v <= 0 {
-		return fmt.Errorf("bad duration %q (want for example 15m)", n.Value)
+		return fmt.Errorf("line %d: bad duration (want for example 15m)", n.Line)
 	}
 	// Token lifetimes are compared in whole seconds.
 	if v%time.Second != 0 {
-		return fmt.Errorf("bad duration %q (whole seconds only)", n.Value)
+		return fmt.Errorf("line %d: bad duration (whole seconds only)", n.Line)
 	}
 	*d = Duration(v)
 	return nil
@@ -47,7 +47,7 @@ func budgetScope(s string) (string, error) {
 	case BudgetScopeRole, BudgetScopeUser, BudgetScopeSession:
 		return s, nil
 	}
-	return "", fmt.Errorf("budget_scope %q is not role, user or session", s)
+	return "", errors.New("budget_scope is not role, user or session")
 }
 
 // hardening validates the optional subject_tokens and audit settings and
@@ -71,14 +71,14 @@ func (p *Policy) hardening() error {
 		a.Sync = AuditSyncNone
 	case AuditSyncNone, AuditSyncInterval, AuditSyncAlways:
 	default:
-		return fmt.Errorf("policy: audit.sync %q is not none, interval or always", a.Sync)
+		return errors.New("policy: audit.sync is not none, interval or always")
 	}
 	switch a.OnFailure {
 	case "":
 		a.OnFailure = AuditOnFailureReport
 	case AuditOnFailureReport, AuditOnFailureReject:
 	default:
-		return fmt.Errorf("policy: audit.on_failure %q is not report or reject", a.OnFailure)
+		return errors.New("policy: audit.on_failure is not report or reject")
 	}
 	if a.Path == "" && (a.Key != "" || a.Sync != AuditSyncNone || a.OnFailure != AuditOnFailureReport) {
 		return errors.New("policy: audit options need audit.path")

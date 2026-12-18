@@ -19,6 +19,12 @@ func (c *classifier) createTable(s *ast.CreateTableStmt) error {
 	if t == nil || s.ReferTable != nil || s.Select != nil || s.Partition != nil || len(c.touched) != 1 || c.f.subquery {
 		return unsupported("CREATE TABLE form not supported for a protected table")
 	}
+	if err := c.tableOptions(s.Options, createOptions); err != nil {
+		return err
+	}
+	if err := c.restrictingKeys(); err != nil {
+		return err
+	}
 	subj := strings.ToLower(t.Subject)
 	hasSubj := false
 	var cols []*ast.ColumnDef
@@ -145,8 +151,27 @@ func (c *classifier) alterTable(s *ast.AlterTableStmt) error {
 	if t == nil {
 		return unsupported("ALTER form not supported on a protected table")
 	}
+	if err := c.restrictingKeys(); err != nil {
+		return err
+	}
 	subj := strings.ToLower(t.Subject)
+	var indexes []string
 	for _, spec := range s.Specs {
+		switch spec.Tp {
+		case ast.AlterTableOption:
+			if err := c.tableOptions(spec.Options, alterOptions); err != nil {
+				return err
+			}
+		case ast.AlterTableDropIndex:
+			indexes = append(indexes, spec.Name)
+		case ast.AlterTableRenameIndex:
+			if isBidxName(spec.ToKey.L) {
+				return unsupported("reserved index name")
+			}
+			indexes = append(indexes, spec.FromKey.O)
+		case ast.AlterTableIndexInvisible:
+			indexes = append(indexes, spec.IndexName.O)
+		}
 		switch spec.Tp {
 		case ast.AlterTableAddColumns, ast.AlterTableDropColumn, ast.AlterTableModifyColumn,
 			ast.AlterTableChangeColumn, ast.AlterTableRenameColumn, ast.AlterTableAlterColumn,
@@ -161,6 +186,82 @@ func (c *classifier) alterTable(s *ast.AlterTableStmt) error {
 				return unsupported("ALTER touching a protected column")
 			}
 		}
+	}
+	if err := c.indexCheck(s.Table, indexes); err != nil {
+		return err
+	}
+	return c.plain()
+}
+
+// Table options a protected table may be created or altered with. Another
+// engine or a character set conversion can drop or damage stored values.
+var (
+	createOptions = map[ast.TableOptionType]bool{
+		ast.TableOptionEngine: true, ast.TableOptionCharset: true, ast.TableOptionCollate: true,
+		ast.TableOptionAutoIncrement: true, ast.TableOptionComment: true,
+	}
+	alterOptions = map[ast.TableOptionType]bool{
+		ast.TableOptionEngine: true, ast.TableOptionAutoIncrement: true, ast.TableOptionComment: true,
+	}
+)
+
+func (c *classifier) tableOptions(opts []*ast.TableOption, allowed map[ast.TableOptionType]bool) error {
+	for _, o := range opts {
+		if !allowed[o.Tp] || (o.Tp == ast.TableOptionEngine && !strings.EqualFold(o.StrValue, "innodb")) {
+			return unsupported("table option not supported on a protected table")
+		}
+	}
+	return nil
+}
+
+// restrictingKeys rejects foreign keys that let a change in another table
+// delete or rewrite rows of the protected one without an audit entry.
+func (c *classifier) restrictingKeys() error {
+	for _, r := range c.f.refs {
+		opts := []ast.ReferOptionType{ast.ReferOptionNoOption, ast.ReferOptionNoOption}
+		if r.OnDelete != nil {
+			opts[0] = r.OnDelete.ReferOpt
+		}
+		if r.OnUpdate != nil {
+			opts[1] = r.OnUpdate.ReferOpt
+		}
+		for _, opt := range opts {
+			switch opt {
+			case ast.ReferOptionNoOption, ast.ReferOptionRestrict, ast.ReferOptionNoAction:
+			default:
+				return unsupported("foreign key action not supported on a protected table")
+			}
+		}
+	}
+	return nil
+}
+
+func isBidxName(name string) bool {
+	return strings.HasSuffix(strings.ToLower(name), BidxSuffix)
+}
+
+// indexCheck refuses a blind-index index and the primary key by name and
+// leaves the others for the server to look up: a moved UNIQUE KEY keeps
+// the client's name (D20).
+func (c *classifier) indexCheck(tn *ast.TableName, names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	for _, n := range names {
+		if isBidxName(n) || strings.EqualFold(n, "primary") {
+			return unsupported("this index of a protected table cannot be changed")
+		}
+	}
+	c.plan.Indexes = &IndexCheck{Schema: tn.Schema.O, Table: tn.Name.O, Names: names}
+	return nil
+}
+
+func (c *classifier) dropIndex(s *ast.DropIndexStmt) error {
+	if c.touched[strings.ToLower(s.Table.Name.L)] == nil || len(c.touched) != 1 {
+		return unsupported("DROP INDEX form not supported on a protected table")
+	}
+	if err := c.indexCheck(s.Table, []string{s.IndexName}); err != nil {
+		return err
 	}
 	return c.plain()
 }

@@ -101,7 +101,12 @@ func TestLoadStrict(t *testing.T) {
 }
 
 func TestExamplePolicyIsRefused(t *testing.T) {
-	_, err := LoadStrict("../../hushsql.example.yaml")
+	data, err := os.ReadFile("../../hushsql.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A checkout may be group-writable; the content is what is under test.
+	_, err = LoadStrict(writeFile(t, t.TempDir(), "example.yaml", string(data), 0o600))
 	if err == nil || !strings.Contains(err.Error(), "CHANGE_ME") {
 		t.Fatalf("example policy: %v", err)
 	}

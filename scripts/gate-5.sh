@@ -16,6 +16,10 @@ fail() { echo "GATE 5 FAIL ($1)"; exit 1; }
 
 # Git does not keep this mode: the fixture must be readable by others whatever the umask was at checkout.
 chmod 644 "$FIXTURES/world-readable.pub"
+# The fixture policies hold test passwords: private, like the deployed ones (scripts/gen-keys.sh).
+chmod 600 "$FIXTURES"/*.yaml
+chmod 664 "$FIXTURES/policy-group-writable.yaml"
+chmod 644 "$FIXTURES/policy-readable.yaml"
 
 # --- container settings ---
 for s in hushsql hushsql-enforce; do
@@ -50,7 +54,11 @@ expect_refused "loose key file" "must not be accessible by group or others" chec
 expect_refused "placeholder (serve)" "CHANGE_ME placeholder" -config /fixtures/placeholder.yaml
 expect_refused "short password (serve)" "shorter than 12 characters" -config /fixtures/short-password.yaml
 expect_refused "loose key file (serve)" "must not be accessible by group or others" -config /fixtures/loose-key-file.yaml
-echo "start-up validation: placeholder, short password and loose key file refused by check and serve"
+expect_refused "group-writable policy" "must not be writable by group or others" check -config /fixtures/policy-group-writable.yaml
+expect_refused "group-writable policy (serve)" "must not be writable by group or others" -config /fixtures/policy-group-writable.yaml
+expect_refused "readable policy with passwords" "holds a password or password verifier and must not be accessible by group or others" check -config /fixtures/policy-readable.yaml
+expect_refused "readable policy with passwords (serve)" "holds a password or password verifier and must not be accessible by group or others" -config /fixtures/policy-readable.yaml
+echo "start-up validation: placeholder, short password, loose key file, group-writable policy and readable policy with passwords refused by check and serve"
 
 # --- start-up validation: transport and password storage ---
 for mode in check serve; do

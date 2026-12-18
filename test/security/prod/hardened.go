@@ -187,8 +187,10 @@ func registerHardened() {
 	registerOperability()
 	registerTokens()
 	registerAudit()
-	// Last: it locks this container's address out for a few seconds.
+	registerSecond()
+	// Last: they lock this container's address out for a few seconds.
 	registerLockout()
+	registerLockoutOpen()
 }
 
 func registerTLS() {
@@ -688,30 +690,39 @@ func registerLimits() {
 			return err
 		}
 		defer c.Close()
-		// A SELECT is stopped by MySQL itself (max_execution_time set by the server).
+		// A SELECT is stopped by MySQL itself (max_execution_time set by the
+		// server). Waiting functions are rejected, so the statement is a join
+		// too large to finish.
+		const slow = "SELECT COUNT(*) FROM information_schema.columns a, information_schema.columns b, information_schema.columns c, information_schema.columns d"
 		start := time.Now()
-		r, err := c.Execute("SELECT SLEEP(60)")
+		_, err = c.Execute(slow)
 		d := time.Since(start)
-		if d > stmtTimeout+4*time.Second {
-			return fmt.Errorf("SELECT SLEEP(60) ran %s", d.Round(time.Second))
+		if err == nil {
+			return fmt.Errorf("the slow SELECT finished after %s", d.Round(time.Second))
 		}
-		how := "returned early"
-		if err != nil {
-			how = oneLine(err.Error())
-		} else if v, _ := r.GetInt(0, 0); v != 1 {
-			return errors.New("SELECT SLEEP(60) was not interrupted")
+		if d < stmtTimeout-time.Second || d > stmtTimeout+4*time.Second {
+			return fmt.Errorf("the slow SELECT ended after %s: %s", d.Round(time.Second), oneLine(err.Error()))
 		}
-		info("SELECT SLEEP(60) with statement_timeout %s: %s after %s", stmtTimeout, how, d.Round(time.Second))
+		info("slow SELECT with statement_timeout %s: %s after %s", stmtTimeout, oneLine(err.Error()), d.Round(time.Second))
 		c.Close()
 
-		// Other statements have no such limit in MySQL: the proxy's deadline ends them.
+		// Other statements have no such limit in MySQL: the proxy's deadline
+		// ends them. This one waits for a row lock another session holds.
+		holder, err := proxy(appU, appDB)
+		if err != nil {
+			return err
+		}
+		defer holder.Close()
+		if err := execAll(holder, "BEGIN", "UPDATE "+table+" SET v = 'held' WHERE id = 1"); err != nil {
+			return err
+		}
 		c, err = proxy(appU, appDB)
 		if err != nil {
 			return err
 		}
 		defer c.Close()
 		start = time.Now()
-		_, err = c.Execute("UPDATE " + table + " SET v = 'slept' WHERE id = 1 AND SLEEP(60) = 0")
+		_, err = c.Execute("UPDATE " + table + " SET v = 'slept' WHERE id = 1")
 		d = time.Since(start)
 		if e := wantHSH(err, hsh008); e != nil {
 			return fmt.Errorf("after %s: %v", d.Round(time.Second), e)
@@ -721,6 +732,9 @@ func registerLimits() {
 		}
 		if _, err := c.Execute("SELECT 1"); err == nil {
 			return errors.New("the session survived its statement deadline")
+		}
+		if _, err := holder.Execute("ROLLBACK"); err != nil {
+			return err
 		}
 		// The statement was killed on the backend, not left running.
 		op, err := operator()
@@ -745,7 +759,7 @@ func registerLimits() {
 		if err != nil || v != "one" {
 			return fmt.Errorf("the timed-out update took effect: %q %v", v, err)
 		}
-		info("UPDATE ... SLEEP(60): ended by the proxy after %s, backend statement killed", d.Round(time.Second))
+		info("UPDATE waiting for a row lock: ended by the proxy after %s, backend statement killed", d.Round(time.Second))
 		return nil
 	})
 
@@ -1187,23 +1201,45 @@ func fingerprint() error {
 }
 
 // drain holds a statement open across a server shutdown: the statement must
-// finish, and the session must end after it.
+// finish, and the session must end after it. The statement waits for a row
+// lock a direct session holds for four seconds.
 func drain() error {
+	const drainTable = appDB + ".prod_drain"
+	op, err := operator()
+	if err != nil {
+		return err
+	}
+	defer op.Close()
+	if err := execAll(op, "DROP TABLE IF EXISTS "+drainTable, "CREATE TABLE "+drainTable+" (id INT PRIMARY KEY)",
+		"INSERT INTO "+drainTable+" VALUES (1)", "BEGIN", "SELECT id FROM "+drainTable+" WHERE id = 1 FOR UPDATE"); err != nil {
+		return err
+	}
+	defer func() { _, _ = op.Execute("DROP TABLE IF EXISTS " + drainTable) }()
 	c, err := proxy(appU, appDB)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
 	fmt.Println("READY")
-	r, err := c.Execute("SELECT SLEEP(4), 'drained'")
+	released := make(chan error, 1)
+	go func() {
+		time.Sleep(4 * time.Second)
+		_, err := op.Execute("COMMIT")
+		released <- err
+	}()
+	start := time.Now()
+	r, err := c.Execute("SELECT id, 'drained' FROM " + drainTable + " WHERE id = 1 FOR UPDATE")
 	if err != nil {
 		return fmt.Errorf("the running statement was cut off: %v", err)
+	}
+	if err := <-released; err != nil {
+		return err
 	}
 	if v, _ := r.GetString(0, 1); v != "drained" {
 		return errors.New("unexpected result")
 	}
-	if n, _ := r.GetInt(0, 0); n != 0 {
-		return errors.New("the statement was interrupted")
+	if time.Since(start) < 3*time.Second {
+		return errors.New("the statement did not wait")
 	}
 	if _, err := c.Execute("SELECT 1"); err == nil {
 		return errors.New("the session went on after the shutdown")

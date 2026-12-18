@@ -10,9 +10,9 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"github.com/AlexVanchov/hushsql/internal/fsafe"
 	"io"
 	"math"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -68,7 +68,7 @@ type Verifier struct {
 }
 
 func NewVerifier(publicKeyPEMPath string) (*Verifier, error) {
-	data, err := os.ReadFile(publicKeyPEMPath)
+	data, err := fsafe.ReadPrivate(publicKeyPEMPath)
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +102,8 @@ func New(cfg Config) (*Verifier, error) {
 		return nil, errors.New("subject: no public key")
 	}
 	for _, p := range paths {
-		data, err := os.ReadFile(p)
+		// Checked on the handle that is read: a writable key can be replaced.
+		data, err := fsafe.ReadPrivate(p)
 		if err != nil {
 			return nil, err
 		}
@@ -292,7 +293,7 @@ func (v *Verifier) checkOptions(c *Claims, pl map[string]any, now time.Time) boo
 	if v.rev != nil {
 		jti, ok := pl["jti"].(string)
 		// A value the revocation file cannot express could never be revoked.
-		if !ok || jti == "" || !listable(jti) || jti[0] == '#' || strings.HasPrefix(jti, subPrefix) || !listable(c.Sub) {
+		if !ok || !listableJti(jti) || !listable(c.Sub) {
 			return false
 		}
 		c.Jti = jti

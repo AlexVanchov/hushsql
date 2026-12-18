@@ -79,6 +79,9 @@ type Role struct {
 	Actions         []string
 	PlaintextBudget int
 	BudgetScope     string
+	// BudgetRoleMax caps what all users or sessions of the role may
+	// reveal per minute together; 0 means no cap.
+	BudgetRoleMax int
 }
 
 type User struct {
@@ -158,6 +161,7 @@ type rawRole struct {
 	Actions         []string  `yaml:"actions"`
 	PlaintextBudget yaml.Node `yaml:"plaintext_budget"`
 	BudgetScope     string    `yaml:"budget_scope"`
+	BudgetRoleMax   yaml.Node `yaml:"plaintext_budget_role_max"`
 }
 
 func Load(path string) (*Policy, error) {
@@ -171,7 +175,7 @@ func Load(path string) (*Policy, error) {
 func Parse(data []byte) (*Policy, error) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return nil, fmt.Errorf("policy: %w", err)
+		return nil, yamlError(err)
 	}
 	if len(doc.Content) == 0 {
 		return nil, errors.New("policy: empty file")
@@ -187,9 +191,46 @@ func Parse(data []byte) (*Policy, error) {
 	dec.KnownFields(true)
 	var raw rawPolicy
 	if err := dec.Decode(&raw); err != nil {
-		return nil, fmt.Errorf("policy: %w", err)
+		return nil, yamlError(err)
 	}
 	return build(&raw)
+}
+
+var (
+	yamlLine    = regexp.MustCompile(`line (\d+)`)
+	yamlUnknown = regexp.MustCompile(`^line (\d+): field (\S+) not found in type `)
+)
+
+// yamlError rewrites a decoder error: the library quotes the start of a
+// value it cannot convert, and that value may be a password. Line numbers
+// and the names of unknown fields are kept.
+func yamlError(err error) error {
+	var te *yaml.TypeError
+	if !errors.As(err, &te) {
+		// This package's own UnmarshalYAML messages: they quote no value.
+		if strings.HasPrefix(err.Error(), "line ") {
+			return fmt.Errorf("policy: %w", err)
+		}
+		if m := yamlLine.FindStringSubmatch(err.Error()); m != nil {
+			return fmt.Errorf("policy: line %s: not valid YAML", m[1])
+		}
+		return errors.New("policy: not valid YAML")
+	}
+	var out []string
+	for _, e := range te.Errors {
+		switch m := yamlLine.FindStringSubmatch(e); {
+		case yamlUnknown.MatchString(e):
+			u := yamlUnknown.FindStringSubmatch(e)
+			out = append(out, "line "+u[1]+": unknown field "+u[2])
+		case m == nil:
+			out = append(out, "a value has the wrong type")
+		case strings.Contains(e, "already defined"):
+			out = append(out, "line "+m[1]+": a key is defined twice")
+		default:
+			out = append(out, "line "+m[1]+": the value has the wrong type")
+		}
+	}
+	return errors.New("policy: " + strings.Join(out, "; "))
 }
 
 var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
@@ -260,7 +301,7 @@ func build(raw *rawPolicy) (*Policy, error) {
 		p.Keys.Provider = "file"
 	}
 	if p.Keys.Provider != "file" {
-		return nil, fmt.Errorf("policy: keys.provider %q is not supported", p.Keys.Provider)
+		return nil, errors.New("policy: keys.provider is not supported (only file)")
 	}
 	if err := p.keyRing(); err != nil {
 		return nil, err
@@ -269,14 +310,14 @@ func build(raw *rawPolicy) (*Policy, error) {
 		p.SubjectTokens.Alg = "EdDSA"
 	}
 	if p.SubjectTokens.Alg != "EdDSA" {
-		return nil, fmt.Errorf("policy: subject_tokens.alg %q is not supported", p.SubjectTokens.Alg)
+		return nil, errors.New("policy: subject_tokens.alg is not supported (only EdDSA)")
 	}
 	switch p.Shapes.Mode {
 	case "":
 		p.Shapes.Mode = ShapesLearn
 	case ShapesLearn, ShapesEnforce:
 	default:
-		return nil, fmt.Errorf("policy: shapes.mode %q is not learn or enforce", p.Shapes.Mode)
+		return nil, errors.New("policy: shapes.mode is not learn or enforce")
 	}
 	if err := p.hardening(); err != nil {
 		return nil, err
@@ -309,7 +350,7 @@ func build(raw *rawPolicy) (*Policy, error) {
 		r := &Role{Name: name}
 		for _, a := range rr.Actions {
 			if a != ActionSendMail {
-				return nil, fmt.Errorf("policy: role %q: unknown action %q", name, a)
+				return nil, fmt.Errorf("policy: role %q: unknown action", name)
 			}
 			r.Actions = append(r.Actions, a)
 		}
@@ -320,6 +361,18 @@ func build(raw *rawPolicy) (*Policy, error) {
 		r.PlaintextBudget = b
 		if r.BudgetScope, err = budgetScope(rr.BudgetScope); err != nil {
 			return nil, fmt.Errorf("policy: role %q: %w", name, err)
+		}
+		if rr.BudgetRoleMax.Kind != 0 {
+			if r.BudgetRoleMax, err = parseBudget(&rr.BudgetRoleMax); err != nil {
+				return nil, fmt.Errorf("policy: role %q: %w", name, err)
+			}
+			// With role scope the budget already is the role's total.
+			if r.BudgetScope == BudgetScopeRole {
+				return nil, fmt.Errorf("policy: role %q: plaintext_budget_role_max needs budget_scope user or session", name)
+			}
+			if r.BudgetRoleMax < 1 || r.BudgetRoleMax < r.PlaintextBudget {
+				return nil, fmt.Errorf("policy: role %q: plaintext_budget_role_max must be at least plaintext_budget", name)
+			}
 		}
 		p.Roles[name] = r
 	}
@@ -334,7 +387,7 @@ func build(raw *rawPolicy) (*Policy, error) {
 			return nil, err
 		}
 		if _, ok := p.Roles[u.Role]; !ok {
-			return nil, fmt.Errorf("policy: user %q: unknown role %q", name, u.Role)
+			return nil, fmt.Errorf("policy: user %q: unknown role", name)
 		}
 		p.Users[name] = &u
 	}
@@ -365,14 +418,14 @@ func buildTable(name string, rt rawTable) (*Table, error) {
 			c.Normalize = NormalizeNone
 		case NormalizeNone, NormalizeEmail, NormalizeDigits:
 		default:
-			return nil, fmt.Errorf("policy: table %q column %q: unknown normalize %q", name, cname, c.Normalize)
+			return nil, fmt.Errorf("policy: table %q column %q: unknown normalize", name, cname)
 		}
 		switch c.Mask {
 		case "":
 			c.Mask = MaskFull
 		case MaskFull, MaskEmail, MaskLast4:
 		default:
-			return nil, fmt.Errorf("policy: table %q column %q: unknown mask %q", name, cname, c.Mask)
+			return nil, fmt.Errorf("policy: table %q column %q: unknown mask", name, cname)
 		}
 		if c.Type == "" {
 			c.Type = DefaultColumnType
@@ -386,20 +439,21 @@ func buildTable(name string, rt rawTable) (*Table, error) {
 
 var budgetRe = regexp.MustCompile(`^([0-9]+)(/min)?$`)
 
+// parseBudget reads "N" or "N/min"; its errors name the line, not the value.
 func parseBudget(n *yaml.Node) (int, error) {
 	if n.Kind == 0 {
 		return 0, nil
 	}
 	if n.Kind != yaml.ScalarNode {
-		return 0, errors.New("plaintext_budget must be a number or N/min")
+		return 0, fmt.Errorf("line %d: budget must be a number or N/min", n.Line)
 	}
 	m := budgetRe.FindStringSubmatch(strings.TrimSpace(n.Value))
 	if m == nil {
-		return 0, fmt.Errorf("bad plaintext_budget %q (want N/min)", n.Value)
+		return 0, fmt.Errorf("line %d: bad budget (want N/min)", n.Line)
 	}
 	v, err := strconv.Atoi(m[1])
 	if err != nil || v < 0 {
-		return 0, fmt.Errorf("bad plaintext_budget %q", n.Value)
+		return 0, fmt.Errorf("line %d: bad budget (want N/min)", n.Line)
 	}
 	return v, nil
 }

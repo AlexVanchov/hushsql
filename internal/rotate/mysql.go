@@ -128,9 +128,19 @@ func (m *MySQL) Swap(t Target, c Column, subject string, old, stored, bidx []byt
 func (m *MySQL) Counts(t Target, c Column) (Counts, error) {
 	subj, col := quote(t.Subject), quote(c.Name)
 	out := Counts{ByKey: map[uint32]uint64{}}
-	q := "SELECT SUBSTRING(" + col + ",1,5),LENGTH(" + col + ")>=" + strconv.Itoa(minStored) + "," + subj + " IS NULL,COUNT(*)" +
-		" FROM " + tableName(t) + " WHERE " + col + " IS NOT NULL GROUP BY 1,2,3"
-	r, err := m.DB.Execute(q)
+	noSubject := subj + " IS NULL"
+	if t.Subject == "" {
+		noSubject = "0"
+	}
+	q := "SELECT SUBSTRING(" + col + ",1,5),LENGTH(" + col + ")>=" + strconv.Itoa(minStored) + "," + noSubject + ",COUNT(*)" +
+		" FROM " + tableName(t) + " WHERE " + col + " IS NOT NULL"
+	var args []any
+	if c.NoIndex {
+		// Such a column may hold plain text: only what looks like a ciphertext is read.
+		q += " AND LENGTH(" + col + ")>=" + strconv.Itoa(minStored) + " AND SUBSTRING(" + col + ",1,1)=?"
+		args = append(args, []byte{crypt.FormatVersion})
+	}
+	r, err := m.DB.Execute(q+" GROUP BY 1,2,3", args...)
 	if err != nil {
 		return out, scrub(err)
 	}
@@ -222,7 +232,7 @@ func Discover(db Execer, pol *policy.Policy, f Filter) (targets []Target, notes 
 		if note != "" {
 			notes = append(notes, note)
 		}
-		if len(t.Columns) > 0 {
+		if len(t.Columns)+len(t.Unrotated) > 0 {
 			targets = append(targets, t)
 		}
 	}
@@ -232,14 +242,13 @@ func Discover(db Execer, pol *policy.Policy, f Filter) (targets []Target, notes 
 // target maps a policy table onto a backend table; cols is lower-case name to actual name and data type.
 func target(pt *policy.Table, schema, table string, cols map[string][2]string) (Target, string) {
 	t := Target{Schema: schema, Table: table, Policy: strings.ToLower(pt.Name)}
-	subj, ok := cols[strings.ToLower(pt.Subject)]
-	if !ok {
-		return t, fmt.Sprintf("%s.%s skipped: no subject column", schema, table)
-	}
-	t.Subject = subj[0]
-	switch strings.ToLower(subj[1]) {
-	case "tinyint", "smallint", "mediumint", "int", "bigint":
-		t.SubjectInt = true
+	subj, hasSubject := cols[strings.ToLower(pt.Subject)]
+	if hasSubject {
+		t.Subject = subj[0]
+		switch strings.ToLower(subj[1]) {
+		case "tinyint", "smallint", "mediumint", "int", "bigint":
+			t.SubjectInt = true
+		}
 	}
 	names := make([]string, 0, len(pt.Sensitive))
 	for name := range pt.Sensitive {
@@ -250,11 +259,20 @@ func target(pt *policy.Table, schema, table string, cols map[string][2]string) (
 	for _, name := range names {
 		c, ok := cols[name]
 		_, okIdx := cols[name+sqlx.BidxSuffix]
-		if !ok || !okIdx {
-			missing = append(missing, name)
+		col := Column{Name: c[0], Policy: name, Normalize: pt.Sensitive[name].Normalize}
+		switch {
+		case ok && okIdx && hasSubject:
+			t.Columns = append(t.Columns, col)
 			continue
+		case ok:
+			// Still counted: values here are lost when their key is retired.
+			col.NoIndex = true
+			t.Unrotated = append(t.Unrotated, col)
 		}
-		t.Columns = append(t.Columns, Column{Name: c[0], Policy: name, Normalize: pt.Sensitive[name].Normalize})
+		missing = append(missing, name)
+	}
+	if !hasSubject {
+		return t, fmt.Sprintf("%s.%s skipped: no subject column", schema, table)
 	}
 	if len(missing) > 0 {
 		return t, fmt.Sprintf("%s.%s: columns skipped, not present with a blind-index column: %s", schema, table, strings.Join(missing, ", "))

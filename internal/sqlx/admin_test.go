@@ -308,7 +308,7 @@ var adminAllowed = []string{
 	"OPTIMIZE TABLE t",
 	"LOCK TABLES t WRITE",
 	"UNLOCK TABLES",
-	"DO SLEEP(0)",
+	"DO 1",
 	"SELECT table_name FROM information_schema.tables WHERE table_schema = 'app'",
 	"SELECT * FROM INFORMATION_SCHEMA.COLUMNS",
 	"SELECT * FROM information_schema.statistics",

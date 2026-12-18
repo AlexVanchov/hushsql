@@ -6,8 +6,8 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"github.com/AlexVanchov/hushsql/internal/fsafe"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -175,7 +175,7 @@ func TLSConfig(mode, caPath, serverName, addr string) (*tls.Config, error) {
 	default:
 		return nil, fmt.Errorf("backend: tls mode %q", mode)
 	}
-	pem, err := os.ReadFile(caPath)
+	pem, err := fsafe.ReadPrivate(caPath)
 	if err != nil {
 		return nil, fmt.Errorf("backend: tls ca: %w", err)
 	}

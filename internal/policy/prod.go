@@ -57,45 +57,48 @@ type Auth struct {
 // Limits are the resource limits. A zero value means the default; a
 // negative count or size turns that limit off.
 type Limits struct {
-	MaxConnections        int      `yaml:"max_connections"`
-	MaxUserConnections    int      `yaml:"max_user_connections"`
-	HandshakeTimeout      Duration `yaml:"handshake_timeout"`
-	IdleTimeout           Duration `yaml:"idle_timeout"`
-	ClientWriteTimeout    Duration `yaml:"client_write_timeout"`
-	MaxPacketBytes        int      `yaml:"max_packet_bytes"`
-	MaxQueryBytes         int      `yaml:"max_query_bytes"`
-	MaxPreparedStatements int      `yaml:"max_prepared_statements"`
-	MaxParameters         int      `yaml:"max_parameters"`
-	MaxInList             int      `yaml:"max_in_list"`
-	MaxResultRows         int      `yaml:"max_result_rows"`
-	MaxResultBytes        int      `yaml:"max_result_bytes"`
-	MaxMailJSONBytes      int      `yaml:"max_mail_json_bytes"`
-	MaxShapes             int      `yaml:"max_shapes"`
-	StatementTimeout      Duration `yaml:"statement_timeout"`
-	BackendConnectTimeout Duration `yaml:"backend_connect_timeout"`
-	BackendWriteTimeout   Duration `yaml:"backend_write_timeout"`
+	MaxConnections     int `yaml:"max_connections"`
+	MaxUserConnections int `yaml:"max_user_connections"`
+	// Connections of one source address that have not logged in yet.
+	MaxUnauthenticatedPerSource int      `yaml:"max_unauthenticated_per_source"`
+	HandshakeTimeout            Duration `yaml:"handshake_timeout"`
+	IdleTimeout                 Duration `yaml:"idle_timeout"`
+	ClientWriteTimeout          Duration `yaml:"client_write_timeout"`
+	MaxPacketBytes              int      `yaml:"max_packet_bytes"`
+	MaxQueryBytes               int      `yaml:"max_query_bytes"`
+	MaxPreparedStatements       int      `yaml:"max_prepared_statements"`
+	MaxParameters               int      `yaml:"max_parameters"`
+	MaxInList                   int      `yaml:"max_in_list"`
+	MaxResultRows               int      `yaml:"max_result_rows"`
+	MaxResultBytes              int      `yaml:"max_result_bytes"`
+	MaxMailJSONBytes            int      `yaml:"max_mail_json_bytes"`
+	MaxShapes                   int      `yaml:"max_shapes"`
+	StatementTimeout            Duration `yaml:"statement_timeout"`
+	BackendConnectTimeout       Duration `yaml:"backend_connect_timeout"`
+	BackendWriteTimeout         Duration `yaml:"backend_write_timeout"`
 }
 
 // DefaultLimits are the limits of a policy that sets none.
 func DefaultLimits() Limits {
 	return Limits{
-		MaxConnections:        200,
-		MaxUserConnections:    100,
-		HandshakeTimeout:      Duration(10 * time.Second),
-		IdleTimeout:           Duration(time.Hour),
-		ClientWriteTimeout:    Duration(time.Minute),
-		MaxPacketBytes:        16 << 20,
-		MaxQueryBytes:         4 << 20,
-		MaxPreparedStatements: 1024,
-		MaxParameters:         4096,
-		MaxInList:             1000,
-		MaxResultRows:         100000,
-		MaxResultBytes:        64 << 20,
-		MaxMailJSONBytes:      64 << 10,
-		MaxShapes:             10000,
-		StatementTimeout:      Duration(5 * time.Minute),
-		BackendConnectTimeout: Duration(10 * time.Second),
-		BackendWriteTimeout:   Duration(30 * time.Second),
+		MaxConnections:              200,
+		MaxUserConnections:          100,
+		MaxUnauthenticatedPerSource: 32,
+		HandshakeTimeout:            Duration(10 * time.Second),
+		IdleTimeout:                 Duration(time.Hour),
+		ClientWriteTimeout:          Duration(time.Minute),
+		MaxPacketBytes:              16 << 20,
+		MaxQueryBytes:               4 << 20,
+		MaxPreparedStatements:       1024,
+		MaxParameters:               4096,
+		MaxInList:                   1000,
+		MaxResultRows:               100000,
+		MaxResultBytes:              64 << 20,
+		MaxMailJSONBytes:            64 << 10,
+		MaxShapes:                   10000,
+		StatementTimeout:            Duration(5 * time.Minute),
+		BackendConnectTimeout:       Duration(10 * time.Second),
+		BackendWriteTimeout:         Duration(30 * time.Second),
 	}
 }
 
@@ -104,6 +107,7 @@ func (l Limits) WithDefaults() Limits {
 	d := DefaultLimits()
 	ints := []struct{ v, d *int }{
 		{&l.MaxConnections, &d.MaxConnections}, {&l.MaxUserConnections, &d.MaxUserConnections},
+		{&l.MaxUnauthenticatedPerSource, &d.MaxUnauthenticatedPerSource},
 		{&l.MaxPacketBytes, &d.MaxPacketBytes}, {&l.MaxQueryBytes, &d.MaxQueryBytes},
 		{&l.MaxPreparedStatements, &d.MaxPreparedStatements}, {&l.MaxParameters, &d.MaxParameters},
 		{&l.MaxInList, &d.MaxInList}, {&l.MaxResultRows, &d.MaxResultRows},
@@ -165,7 +169,7 @@ func (p *Policy) prod() error {
 		t.MinVersion = "1.2"
 	case "1.2", "1.3":
 	default:
-		return fmt.Errorf("policy: tls.min_version %q is not 1.2 or 1.3", t.MinVersion)
+		return errors.New("policy: tls.min_version is not 1.2 or 1.3")
 	}
 
 	b := &p.Backend.TLS
@@ -186,7 +190,7 @@ func (p *Policy) prod() error {
 			return errors.New("policy: backend.tls.mode verify needs backend.tls.ca")
 		}
 	default:
-		return fmt.Errorf("policy: backend.tls.mode %q is not disabled, required or verify", b.Mode)
+		return errors.New("policy: backend.tls.mode is not disabled, required or verify")
 	}
 
 	a := &p.Auth
@@ -210,7 +214,7 @@ func (p *Policy) prod() error {
 		p.Log.Format = LogText
 	case LogText, LogJSON:
 	default:
-		return fmt.Errorf("policy: log.format %q is not text or json", p.Log.Format)
+		return errors.New("policy: log.format is not text or json")
 	}
 	p.Log.Level = strings.ToLower(p.Log.Level)
 	switch p.Log.Level {
@@ -218,7 +222,7 @@ func (p *Policy) prod() error {
 		p.Log.Level = "info"
 	case "debug", "info", "warn", "error":
 	default:
-		return fmt.Errorf("policy: log.level %q is not debug, info, warn or error", p.Log.Level)
+		return errors.New("policy: log.level is not debug, info, warn or error")
 	}
 	if p.Shutdown.Grace == 0 {
 		p.Shutdown.Grace = Duration(10 * time.Second)

@@ -27,7 +27,7 @@ func keyFile(t *testing.T) (ed25519.PrivateKey, ed25519.PublicKey, string) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "auth.pub")
-	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0o644); err != nil {
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return priv, pub, path
@@ -246,7 +246,7 @@ func TestKeyRotation(t *testing.T) {
 		t.Error("missing key file accepted")
 	}
 	rsa := filepath.Join(t.TempDir(), "bad.pub")
-	os.WriteFile(rsa, []byte("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n"), 0o644)
+	os.WriteFile(rsa, []byte("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n"), 0o600)
 	if _, err := New(Config{PublicKey: pathA, RotationKeys: []string{rsa}}); err == nil {
 		t.Error("bad key file accepted")
 	}
@@ -270,7 +270,7 @@ func tok(priv ed25519.PrivateKey, sub, jti string) string {
 }
 
 func TestRevocation(t *testing.T) {
-	path := revFile(t, "# comment\n\n  j-revoked  \nsub:99\nj-other\r\n")
+	path := revFile(t, "# comment\n\nj-revoked\nsub:99\nj-other\r\n#end 3\n")
 	priv, v := withOptions(t, Options{RevokedFile: path})
 	ok := func(tk string, at time.Time) bool {
 		c, err := v.Verify(tk, at)
@@ -313,7 +313,7 @@ func TestRevocation(t *testing.T) {
 	if v.Revoked(c, now) {
 		t.Fatal("fresh claims revoked")
 	}
-	if err := os.WriteFile(path, []byte("j-session\n"), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte("j-session\n#end 1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	// Checked at most once per second: same second keeps the old list.
@@ -336,7 +336,7 @@ func TestRevocation(t *testing.T) {
 
 	// Subject revocation reaches an existing session too.
 	c2, _ := v.Verify(tok(priv, "6", "j-6"), later)
-	os.WriteFile(path, []byte("sub:6\n"), 0o644)
+	os.WriteFile(path, []byte("sub:6\n#end 1\n"), 0o644)
 	if later = later.Add(time.Second); !v.Revoked(c2, later) {
 		t.Fatal("revoked subject still valid")
 	}
@@ -350,14 +350,14 @@ func TestRevocationFailsClosed(t *testing.T) {
 	if _, err := New(Config{PublicKey: key, Options: Options{RevokedFile: t.TempDir()}}); err == nil {
 		t.Fatal("a directory was accepted as revocation file")
 	}
-	if _, err := New(Config{PublicKey: key, Options: Options{RevokedFile: revFile(t, "sub:\n")}}); err == nil {
+	if _, err := New(Config{PublicKey: key, Options: Options{RevokedFile: revFile(t, "sub:\n#end 1\n")}}); err == nil {
 		t.Fatal("empty subject entry accepted")
 	}
-	if _, err := New(Config{PublicKey: key, Options: Options{RevokedFile: revFile(t, strings.Repeat("a", MaxTokenSize+1)+"\nj1\n")}}); err == nil {
+	if _, err := New(Config{PublicKey: key, Options: Options{RevokedFile: revFile(t, strings.Repeat("a", MaxTokenSize+1)+"\nj1\n#end 2\n")}}); err == nil {
 		t.Fatal("over-long line accepted")
 	}
 
-	path := revFile(t, "j-revoked\n")
+	path := revFile(t, "j-revoked\n#end 1\n")
 	priv, v := withOptions(t, Options{RevokedFile: path})
 	at := now
 	c, err := v.Verify(tok(priv, "1", "j1"), at)
@@ -381,7 +381,7 @@ func TestRevocationFailsClosed(t *testing.T) {
 		t.Fatal("session valid again without a readable file")
 	}
 	// It comes back: valid tokens work again, listed ones do not.
-	if err := os.WriteFile(path, []byte("j-revoked\n"), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte("j-revoked\n#end 1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	at = at.Add(time.Second)
@@ -393,7 +393,7 @@ func TestRevocationFailsClosed(t *testing.T) {
 	}
 
 	// Reload (SIGHUP) picks a change up without waiting for the next second.
-	os.WriteFile(path, []byte("j1\n"), 0o644)
+	os.WriteFile(path, []byte("j1\n#end 1\n"), 0o644)
 	if v.Revoked(c, at) {
 		t.Fatal("re-read within the same second")
 	}
@@ -410,7 +410,7 @@ func TestRevocationFailsClosed(t *testing.T) {
 
 // A replaced file with the same size and mtime is still noticed (new inode).
 func TestRevocationReplacedFile(t *testing.T) {
-	path := revFile(t, "j-aaa\n")
+	path := revFile(t, "j-aaa\n#end 1\n")
 	priv, v := withOptions(t, Options{RevokedFile: path})
 	c, err := v.Verify(tok(priv, "1", "j-bbb"), now)
 	if err != nil {
@@ -418,7 +418,7 @@ func TestRevocationReplacedFile(t *testing.T) {
 	}
 	fi, _ := os.Stat(path)
 	tmp := path + ".new"
-	os.WriteFile(tmp, []byte("j-bbb\n"), 0o644)
+	os.WriteFile(tmp, []byte("j-bbb\n#end 1\n"), 0o644)
 	os.Chtimes(tmp, fi.ModTime(), fi.ModTime())
 	if err := os.Rename(tmp, path); err != nil {
 		t.Fatal(err)
@@ -429,7 +429,7 @@ func TestRevocationReplacedFile(t *testing.T) {
 }
 
 func TestRevocationConcurrent(t *testing.T) {
-	path := revFile(t, "j-x\n")
+	path := revFile(t, "j-x\n#end 1\n")
 	priv, v := withOptions(t, Options{RevokedFile: path})
 	var wg sync.WaitGroup
 	for g := 0; g < 8; g++ {

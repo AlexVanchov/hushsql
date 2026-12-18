@@ -649,7 +649,7 @@ func TestStatementTimeout(t *testing.T) {
 	p := startProd(t, "", "limits: {statement_timeout: 1s}\n")
 	c := p.must(t)
 	start := time.Now()
-	_, err := c.Execute("SELECT SLEEP(3)")
+	_, err := c.Execute("SELECT slow FROM t")
 	wantLimit(t, err, "statement timeout")
 	if d := time.Since(start); d > 2500*time.Millisecond {
 		t.Fatalf("took %v", d)
@@ -842,7 +842,7 @@ func TestGracefulShutdown(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := busy.Execute("SELECT SLEEP(3)")
+		_, err := busy.Execute("SELECT slow FROM t")
 		done <- err
 	}()
 	time.Sleep(300 * time.Millisecond)
@@ -874,7 +874,7 @@ func TestShutdownGraceExpires(t *testing.T) {
 	busy := p.must(t)
 	done := make(chan error, 1)
 	go func() {
-		_, err := busy.Execute("SELECT SLEEP(3)")
+		_, err := busy.Execute("SELECT slow FROM t")
 		done <- err
 	}()
 	time.Sleep(300 * time.Millisecond)

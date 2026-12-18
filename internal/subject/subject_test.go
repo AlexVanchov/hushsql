@@ -29,7 +29,7 @@ func keys(t *testing.T) (ed25519.PrivateKey, []byte, *Verifier) {
 	}
 	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
 	path := filepath.Join(t.TempDir(), "auth.pub")
-	if err := os.WriteFile(path, pemBytes, 0o644); err != nil {
+	if err := os.WriteFile(path, pemBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	v, err := NewVerifier(path)

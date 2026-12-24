@@ -3,7 +3,7 @@ module github.com/AlexVanchov/hushsql
 go 1.26.0
 
 require (
-	github.com/go-mysql-org/go-mysql v1.17.0
+	github.com/go-mysql-org/go-mysql v1.17.1
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/pingcap/tidb/pkg/parser v0.0.0-20260923082834-1869807c5fdb
 	golang.org/x/crypto v0.62.0
